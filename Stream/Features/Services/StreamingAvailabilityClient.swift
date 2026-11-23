@@ -91,6 +91,11 @@ nonisolated struct StreamingAvailabilityClient: Sendable {
             else { continue }
 
             links.serviceLinks[service.id] = url
+            if let expiresOn = option.expiresOn {
+                links.leaving = (links.leaving ?? [:]).merging(
+                    [service.id: Date(timeIntervalSince1970: TimeInterval(expiresOn))]
+                ) { first, _ in first }
+            }
         }
 
         links.seasons = (show.seasons ?? []).enumerated().compactMap { seasonIndex, season in
@@ -159,6 +164,8 @@ nonisolated struct StreamingAvailabilityClient: Sendable {
         let type: String
         let link: String
         let videoLink: String?
+        /// When it leaves the service, as a Unix time, if announced.
+        let expiresOn: Int?
 
         /// Watchable with the service itself, without paying per title or
         /// adding a channel.

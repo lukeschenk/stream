@@ -32,11 +32,20 @@ struct TMDBProviderReference: Codable, Hashable, Sendable {
             return .primeVideo
         }
 
+        // Likewise Apple TV's subscription and its rent/buy store ("Apple TV
+        // Store", formerly iTunes) both open in the Apple TV site. Channels
+        // sold through other services don't count.
+        let isAppleTV = words.starts(with: ["apple", "tv"]) || words == ["apple", "itunes"]
+        if isAppleTV, !words.contains("channel") {
+            return .appleTV
+        }
+
         return nil
     }
 
     private enum ProviderFamily {
         case primeVideo
+        case appleTV
     }
 }
 

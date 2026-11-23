@@ -22,6 +22,26 @@ enum BrowserURLPolicy {
         return true
     }
 
+    /// Switches a plain `http://` page link to `https://`, as Safari does.
+    /// Sites such as Disney+ still have old `http://` links that their
+    /// servers answer over HTTPS too.
+    static func upgradingToHTTPS(_ request: URLRequest) -> URLRequest {
+        guard let url = request.url,
+              url.scheme?.lowercased() == "http",
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false)
+        else { return request }
+
+        components.scheme = "https"
+        if components.port == 80 {
+            components.port = nil
+        }
+        guard let upgraded = components.url else { return request }
+
+        var request = request
+        request.url = upgraded
+        return request
+    }
+
     static func rejectionMessage(for url: URL?) -> String {
         guard let url else { return "Stream blocked an invalid link." }
         if url.scheme?.lowercased() == "http" {
@@ -70,6 +90,7 @@ final class BrowserNavigationRouter {
 
     @discardableResult
     func openInCurrentPage(_ request: URLRequest) -> Bool {
+        let request = BrowserURLPolicy.upgradingToHTTPS(request)
         guard BrowserURLPolicy.allowsExternalNavigation(to: request.url) else {
             blockedNavigationMessage = BrowserURLPolicy.rejectionMessage(
                 for: request.url

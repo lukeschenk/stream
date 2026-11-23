@@ -17,8 +17,13 @@ final class AppModel {
     let jellyfin: JellyfinConnection
     let trakt: TraktConnection
     let serviceAvailability: ServiceAvailabilityModel
+    /// IMDb and Rotten Tomatoes scores, when an OMDb key is set.
+    let ratings = TitleRatingsModel()
     let titleLinks = TitleLinksModel()
     let showSchedules = ShowScheduleModel()
+    /// The Jellyfin title playing, which keeps going in a small player
+    /// when you leave its page.
+    let nowPlaying = JellyfinNowPlaying()
     private(set) var watchlistSync: WatchlistCloudSync?
     private(set) var settingsSync: ProfileSettingsCloudSync?
     private(set) var tmdbClient: TMDBClient
@@ -28,9 +33,18 @@ final class AppModel {
     private(set) var selection: SidebarSelection?
     private(set) var navigationRequest: NavigationRequest?
     @ObservationIgnored
-    private let userDefaults: UserDefaults
+    let userDefaults: UserDefaults
     @ObservationIgnored
-    private let analytics: any AnalyticsTracking
+    let analytics: any AnalyticsTracking
+    /// The highest age rating this profile may see.
+    var ageLimit: AgeRatingLimit = .none {
+        didSet { ageLimitDidChange(from: oldValue) }
+    }
+
+    /// While Stream is starting the Jellyfin server on this Mac.
+    var isStartingJellyfin = false
+    /// Bumped when Jellyfin screens should load again.
+    var jellyfinRefreshCount = 0
 
     private var lastSelectedSiteKey: String {
         profile.defaultsKey("lastSelectedSiteID")
@@ -64,11 +78,12 @@ final class AppModel {
             client: client
         )
         tmdbClient = client
-        serviceAvailability = ServiceAvailabilityModel(client: client)
+        serviceAvailability = ServiceAvailabilityModel(client: client, cache: ServiceAvailabilityModel.savedCache())
         tmdbSearch = TMDBSearchModel(
             client: client,
             userDefaults: userDefaults
         )
+        ageLimit = AgeRatingLimit.stored(for: profile, in: userDefaults)
         restoreSelection()
         if userDefaults.object(forKey: profile.defaultsKey(WatchlistCloudSync.preferenceKey)) as? Bool ?? true {
             startICloudSync()
@@ -116,6 +131,7 @@ final class AppModel {
             client: tmdbClient,
             userDefaults: userDefaults
         )
+        ageLimit = AgeRatingLimit.stored(for: profile, in: userDefaults)
         restoreSelection()
         analytics.track(.appLaunched)
     }
@@ -135,12 +151,12 @@ extension AppModel {
     func destination(for selection: SidebarSelection?) -> URL? {
         switch selection {
         case let .site(siteID):
-            siteStore.sites.first { $0.id == siteID }?.url
+            siteStore.sites.first { $0.id == siteID }.flatMap { lastPage(for: $0) ?? $0.url }
         case let .continueWatching(itemID):
             continueWatchingStore.item(id: itemID)?.url
         case let .watchlistItem(itemID):
             watchlistStore.item(id: itemID)?.url
-        case .home, .jellyfin, nil:
+        case .home, .jellyfin, .watchlist, nil:
             nil
         }
     }
@@ -256,6 +272,7 @@ extension AppModel {
                 forKey: lastSelectedSiteKey
             )
         }
+        userDefaults.set(newSelection?.storageValue, forKey: lastScreenKey)
     }
 
     func deleteSite(_ site: SavedSite) {
@@ -264,6 +281,7 @@ extension AppModel {
             navigate(to: nil)
         }
 
+        forgetLastPage(for: site)
         continueWatchingStore.removeItems(forSiteID: site.id)
         siteStore.deleteSite(id: site.id)
         analytics.track(.siteDeleted)
@@ -313,8 +331,8 @@ extension AppModel {
         analytics.track(.letterboxdImportSucceeded)
     }
 
-    func addWatchlistItem(title: String, year: Int?, url: URL?) {
-        let item = watchlistStore.add(title: title, year: year, url: url)
+    func addWatchlistItem(title: String, year: Int?, url: URL?, list: UUID = WatchlistList.mainID) {
+        let item = watchlistStore.add(title: title, year: year, url: url, list: list)
         mediaIdentification.identifyInBackground(.watchlist(item.id))
         analytics.track(.watchlistItemAdded)
     }
@@ -344,7 +362,7 @@ extension AppModel {
     }
 
     func activateSite(matching url: URL?) {
-        guard selection?.showsNativeContent != true,
+        guard !showsNativeContent,
               let url,
               let host = normalizedHost(for: url),
               let site = siteStore.sites.first(where: {
@@ -369,10 +387,7 @@ extension AppModel {
             )
             let savedTitle: String =
                 if let site = selectedSite {
-                    PageTitleCleaner.clean(
-                        trimmedTitle,
-                        siteName: site.name
-                    )
+                    ServiceTitlePage.cleanTitle(trimmedTitle, siteName: site.name)
                 } else {
                     trimmedTitle.isEmpty
                         ? url.host() ?? "Untitled Page"
@@ -389,8 +404,8 @@ extension AppModel {
         }
     }
 
-    func toggleWatchlist(title: String, url: URL) {
-        if let item = watchlistStore.item(matching: url) {
+    func toggleWatchlist(title: String, url: URL, list: UUID = WatchlistList.mainID) {
+        if let item = watchlistStore.item(matching: url, in: list) {
             removeWatchlistItem(item)
             return
         }
@@ -400,10 +415,7 @@ extension AppModel {
         )
         let savedTitle: String =
             if let site = selectedSite {
-                PageTitleCleaner.clean(
-                    trimmedTitle,
-                    siteName: site.name
-                )
+                ServiceTitlePage.cleanTitle(trimmedTitle, siteName: site.name)
             } else {
                 trimmedTitle.isEmpty
                     ? url.host() ?? "Untitled Movie"
@@ -411,10 +423,14 @@ extension AppModel {
             }
 
         let item = watchlistStore.add(
-            title: savedTitle,
+            title: selectedSite.map { ServiceTitlePage.cleanTitle(trimmedTitle, siteName: $0.name) } ?? savedTitle,
             year: nil,
-            url: url
+            url: url,
+            list: list
         )
+        if let site = selectedSite {
+            watchlistStore.setAvailability([item.id: [site.name]])
+        }
         mediaIdentification.identifyInBackground(.watchlist(item.id))
         analytics.track(.watchlistItemAdded)
     }
@@ -425,14 +441,18 @@ extension AppModel {
             siteID
         case let .continueWatching(itemID):
             continueWatchingStore.item(id: itemID)?.siteID
-        case .watchlistItem:
-            nil
-        case .home, .jellyfin, nil:
+        case .watchlistItem, .watchlist, .home, .jellyfin, nil:
             nil
         }
     }
 
     private func restoreSelection() {
+        if let screen = savedLastScreen() {
+            selection = screen
+            navigate(to: destination(for: selection))
+            return
+        }
+
         let savedID =
             userDefaults
                 .string(forKey: lastSelectedSiteKey)
@@ -451,7 +471,7 @@ extension AppModel {
         navigationRequest = url.map(NavigationRequest.init(url:))
     }
 
-    private func normalizedHost(for url: URL?) -> String? {
+    func normalizedHost(for url: URL?) -> String? {
         guard var host = url?.host()?.lowercased() else { return nil }
 
         if host.hasPrefix("www.") {
@@ -470,7 +490,9 @@ extension AppModel {
     /// Shares the watchlist, streaming services and Jellyfin server.
     private func startICloudSync() {
         watchlistSync = WatchlistCloudSync(store: watchlistStore, profile: profile)
-        settingsSync = ProfileSettingsCloudSync(sites: siteStore, jellyfin: jellyfin, profile: profile)
+        settingsSync = ProfileSettingsCloudSync(
+            sites: siteStore, jellyfin: jellyfin, watchlist: watchlistStore, profile: profile
+        )
     }
 
     /// Whether this build has the iCloud capability at all.
@@ -523,5 +545,13 @@ extension AppModel {
         if selection == nil, let first = siteStore.sites.first {
             select(.site(first.id))
         }
+    }
+}
+
+extension AppModel {
+    func ageLimitDidChange(from oldValue: AgeRatingLimit) {
+        guard ageLimit != oldValue else { return }
+        ageLimit.save(for: profile, in: userDefaults)
+        jellyfinRefreshCount += 1
     }
 }

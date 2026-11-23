@@ -10,11 +10,21 @@ struct JellyfinSeriesView: View {
     @State private var episodes: [JellyfinItem] = []
     @State private var isLoadingEpisodes = false
     @State private var errorMessage: String?
+    @Environment(JellyfinLibraryActions.self) private var actions
+
+    private var current: JellyfinItem {
+        actions.resolved(series)
+    }
 
     var body: some View {
         List {
             header
                 .listRowSeparator(.hidden)
+
+            if current.looksUnmatched {
+                JellyfinUnmatchedNotice(item: current) { actions.fixingMatch = current }
+                    .listRowSeparator(.hidden)
+            }
 
             if seasons.count > 1 {
                 Picker("Season", selection: $selectedSeasonID) {
@@ -48,6 +58,19 @@ struct JellyfinSeriesView: View {
         }
         .listStyle(.inset)
         .navigationTitle(series.displayTitle)
+        .toolbar {
+            ToolbarItem {
+                Menu {
+                    Button("Fix Match…", systemImage: "wand.and.stars") { actions.fixingMatch = current }
+                    Button("Refresh Details", systemImage: "arrow.clockwise") {
+                        Task { await actions.refreshMetadata(current) }
+                    }
+                } label: {
+                    Label("More", systemImage: "ellipsis")
+                }
+                .help("Fix Match or refresh this show's details")
+            }
+        }
         .task { await loadSeasons() }
         .task(id: selectedSeasonID) { await loadEpisodes() }
     }

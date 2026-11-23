@@ -38,8 +38,22 @@ struct ContentView: View {
                     .padding(32)
                 }
             }
+            .overlay(alignment: .bottomTrailing) {
+                JellyfinMiniPlayer(nowPlaying: model.nowPlaying) { item in
+                    model.openJellyfinItem(item, play: true)
+                }
+            }
+            .animation(.snappy, value: model.nowPlaying.showsMiniPlayer)
         }
-        .navigationTitle(model.selection == .home ? "Home" : "Stream")
+        // ⌘K opens search from anywhere, not only from a service's toolbar.
+        .background {
+            Button("Search") { model.showCommandPalette() }
+                .keyboardShortcut("k", modifiers: .command)
+                .opacity(0)
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
+        }
+        .navigationTitle(windowTitle)
         .navigationSubtitle(model.profile == .main ? "" : "\(model.profile.displayName) Profile")
         .sheet(isPresented: $showingOnboarding) {
             OnboardingView(model: model) {
@@ -64,6 +78,12 @@ struct ContentView: View {
                 mode: .add
             )
         }
+    }
+
+    /// The service you're on, or the screen's name.
+    private var windowTitle: String {
+        if model.selection == .home { return "Home" }
+        return model.selectedSite?.name ?? "Stream"
     }
 
     private func perform(_ action: CommandPaletteAction) {

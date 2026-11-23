@@ -1,41 +1,5 @@
 import Foundation
 
-nonisolated enum JellyfinError: LocalizedError, Equatable {
-    case invalidServerAddress
-    case notSignedIn
-    case invalidCredentials
-    case unauthorized
-    case invalidResponse
-    case noPlayableSource
-    case quickConnectDisabled
-    case quickConnectExpired
-    case server(statusCode: Int)
-
-    var errorDescription: String? {
-        switch self {
-        case .invalidServerAddress:
-            "Enter a server address such as http://192.168.1.20:8096."
-        case .notSignedIn:
-            "Sign in to Jellyfin in Settings."
-        case .invalidCredentials:
-            "The username or password is incorrect."
-        case .unauthorized:
-            "Jellyfin signed this device out. Sign in again in Settings."
-        case .invalidResponse:
-            "The Jellyfin server returned a response Stream could not read."
-        case .noPlayableSource:
-            "Jellyfin could not find a way to stream this item to Stream."
-        case .quickConnectDisabled:
-            "Quick Connect is turned off on this server. Turn it on in Jellyfin’s dashboard under General, "
-                + "or sign in with your password."
-        case .quickConnectExpired:
-            "The code expired before it was approved. Try again."
-        case let .server(statusCode):
-            "The Jellyfin server could not complete the request (\(statusCode))."
-        }
-    }
-}
-
 nonisolated protocol JellyfinHTTPSession: Sendable {
     func data(for request: URLRequest) async throws -> (Data, URLResponse)
 }
@@ -51,6 +15,8 @@ nonisolated struct JellyfinClient: Sendable {
     let deviceName: String
     let clientVersion: String
     let accessToken: String?
+    /// The profile's age limit; lists leave out titles rated above it.
+    var ageLimit: AgeRatingLimit = .none
     private let session: any JellyfinHTTPSession
 
     init(
@@ -70,7 +36,7 @@ nonisolated struct JellyfinClient: Sendable {
     }
 
     func authenticated(with token: String) -> JellyfinClient {
-        JellyfinClient(
+        var client = JellyfinClient(
             serverURL: serverURL,
             deviceID: deviceID,
             deviceName: deviceName,
@@ -78,12 +44,31 @@ nonisolated struct JellyfinClient: Sendable {
             accessToken: token,
             session: session
         )
+        client.ageLimit = ageLimit
+        return client
+    }
+
+    /// Only the items the profile's age limit allows.
+    func allowed(_ items: [JellyfinItem]) -> [JellyfinItem] {
+        ageLimit == .none ? items : items.filter { ageLimit.allows($0.officialRating) }
     }
 
     // MARK: Server address
 
     /// Turns what people paste into a server base URL: adds `http://` when the
     /// scheme is missing and drops the web client's `/web/#/...` suffix.
+    /// Whether `url` points at this device itself, so other devices can't
+    /// use it.
+    static func isLoopback(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return false }
+        let trimmed = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        return trimmed == "localhost"
+            || trimmed.hasSuffix(".localhost")
+            || trimmed.hasPrefix("127.")
+            || trimmed == "::1"
+            || trimmed == "0.0.0.0"
+    }
+
     static func serverURL(from input: String) -> URL? {
         var text = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return nil }
@@ -163,7 +148,8 @@ nonisolated struct JellyfinClient: Sendable {
         parentID: String,
         collectionType: String?,
         startIndex: Int = 0,
-        limit: Int = 100
+        limit: Int = 100,
+        sort: JellyfinLibrarySort = .default
     ) async throws -> JellyfinItemPage {
         let response: JellyfinItemsResponse = try await send(
             path: "Items",
@@ -175,15 +161,13 @@ nonisolated struct JellyfinClient: Sendable {
                     name: "includeItemTypes",
                     value: Self.itemTypes(forCollectionType: collectionType)
                 ),
-                URLQueryItem(name: "sortBy", value: "SortName"),
-                URLQueryItem(name: "sortOrder", value: "Ascending"),
                 URLQueryItem(name: "startIndex", value: String(startIndex)),
                 URLQueryItem(name: "limit", value: String(limit))
-            ] + Self.listFields
+            ] + sort.queryItems + Self.listFields
         )
 
         return JellyfinItemPage(
-            items: response.items,
+            items: allowed(response.items),
             totalCount: response.totalRecordCount ?? response.items.count
         )
     }
@@ -197,7 +181,7 @@ nonisolated struct JellyfinClient: Sendable {
                 URLQueryItem(name: "limit", value: String(limit))
             ] + Self.listFields
         )
-        return response.items
+        return allowed(response.items)
     }
 
     func nextUp(userID: String, limit: Int = 24) async throws -> [JellyfinItem] {
@@ -210,7 +194,7 @@ nonisolated struct JellyfinClient: Sendable {
                 URLQueryItem(name: "enableResumable", value: "false")
             ] + Self.listFields
         )
-        return response.items
+        return allowed(response.items)
     }
 
     /// Movies and shows in the library whose names match `term`.
@@ -229,7 +213,7 @@ nonisolated struct JellyfinClient: Sendable {
                 URLQueryItem(name: "enableImageTypes", value: "Primary,Backdrop,Thumb")
             ]
         )
-        return response.items
+        return allowed(response.items)
     }
 
     func seasons(seriesID: String, userID: String) async throws -> [JellyfinItem] {
@@ -367,12 +351,14 @@ nonisolated struct JellyfinClient: Sendable {
         }
     }
 
-    private func sendWithoutResponse(path: String, method: String) async throws {
+    func sendWithoutResponse(path: String, method: String) async throws {
         _ = try await perform(request(path: path, method: method, query: [], body: Optional<Data>.none))
     }
 
-    private func sendWithoutResponse(path: String, method: String, body: some Encodable) async throws {
-        _ = try await perform(request(path: path, method: method, query: [], body: body))
+    func sendWithoutResponse(
+        path: String, method: String, query: [URLQueryItem] = [], body: some Encodable
+    ) async throws {
+        _ = try await perform(request(path: path, method: method, query: query, body: body))
     }
 
     private func perform(_ request: URLRequest) async throws -> Data {
@@ -400,7 +386,8 @@ nonisolated extension JellyfinClient {
         itemID: String,
         userID: String,
         profile: JellyfinDeviceProfile = .avPlayer,
-        subtitleStreamIndex: Int? = nil
+        subtitleStreamIndex: Int? = nil,
+        forceTranscode: Bool = false
     ) async throws -> JellyfinPlaybackSource {
         let response: JellyfinPlaybackInfoResponse = try await send(
             path: "Items/\(itemID)/PlaybackInfo",
@@ -411,8 +398,8 @@ nonisolated extension JellyfinClient {
                 maxStreamingBitrate: profile.maxStreamingBitrate,
                 deviceProfile: profile,
                 subtitleStreamIndex: subtitleStreamIndex,
-                enableDirectPlay: subtitleStreamIndex == nil,
-                enableDirectStream: subtitleStreamIndex == nil
+                enableDirectPlay: subtitleStreamIndex == nil && !forceTranscode,
+                enableDirectStream: subtitleStreamIndex == nil && !forceTranscode
             )
         )
 
@@ -507,7 +494,7 @@ nonisolated extension JellyfinClient {
     }
 
     private static let listFields = [
-        URLQueryItem(name: "fields", value: "Overview,PrimaryImageAspectRatio"),
+        URLQueryItem(name: "fields", value: "Overview,PrimaryImageAspectRatio,ProviderIds,SortName"),
         URLQueryItem(name: "enableUserData", value: "true"),
         URLQueryItem(name: "imageTypeLimit", value: "1"),
         URLQueryItem(name: "enableImageTypes", value: "Primary,Backdrop,Thumb")

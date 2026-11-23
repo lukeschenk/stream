@@ -7,6 +7,22 @@ struct ProfileSettingsSnapshot: Equatable {
     var sites: [SavedSite]
     var jellyfin: JellyfinServerSuggestion?
     var modifiedAt: Date
+    /// The watchlists' names. Their entries sync on their own.
+    var watchlists: [WatchlistList]?
+    /// Watchlists deleted on any device.
+    var deletedWatchlists: [UUID] = []
+
+    init(
+        sites: [SavedSite],
+        jellyfin: JellyfinServerSuggestion?,
+        modifiedAt: Date,
+        watchlists: [WatchlistList]? = nil
+    ) {
+        self.sites = sites
+        self.jellyfin = jellyfin
+        self.modifiedAt = modifiedAt
+        self.watchlists = watchlists
+    }
 
     /// The first time a device syncs, keep its own sites and add the ones
     /// iCloud has that it doesn't.

@@ -11,6 +11,8 @@ final class ProfileSettingsCloudSync {
     private enum Field {
         static let sites = "sites"
         static let jellyfin = "jellyfin"
+        static let watchlists = "watchlists"
+        static let deletedWatchlists = "deletedWatchlists"
         static let modifiedAt = "modifiedAt"
     }
 
@@ -20,6 +22,7 @@ final class ProfileSettingsCloudSync {
     private let recordID: CKRecord.ID
     private let sites: SiteStore
     private let jellyfin: JellyfinConnection
+    private let watchlist: WatchlistStore?
     private let userDefaults: UserDefaults
     private let modifiedKey: String
     private var saveTask: Task<Void, Never>?
@@ -29,6 +32,7 @@ final class ProfileSettingsCloudSync {
     init?(
         sites: SiteStore,
         jellyfin: JellyfinConnection,
+        watchlist: WatchlistStore? = nil,
         profile: AppProfile,
         userDefaults: UserDefaults = .standard
     ) {
@@ -38,11 +42,13 @@ final class ProfileSettingsCloudSync {
         recordID = CKRecord.ID(recordName: "settings-\(profile.rawValue)")
         self.sites = sites
         self.jellyfin = jellyfin
+        self.watchlist = watchlist
         self.userDefaults = userDefaults
         modifiedKey = profile.defaultsKey("settings.modifiedAt")
 
         sites.changeHandler = { [weak self] in self?.localChanged() }
         jellyfin.accountChangeHandler = { [weak self] in self?.localChanged() }
+        watchlist?.listsChangeHandler = { [weak self] in self?.localChanged() }
 
         Task { await self.refresh() }
     }
@@ -50,6 +56,7 @@ final class ProfileSettingsCloudSync {
     func stop() {
         sites.changeHandler = nil
         jellyfin.accountChangeHandler = nil
+        watchlist?.listsChangeHandler = nil
         saveTask?.cancel()
         refreshTask?.cancel()
     }
@@ -102,11 +109,17 @@ final class ProfileSettingsCloudSync {
 
         guard let record, let remote = Self.snapshot(from: record) else {
             // Nothing in iCloud yet: share what this device has.
-            if !sites.sites.isEmpty || jellyfin.currentSuggestion != nil {
+            if !sites.sites.isEmpty || jellyfin.currentSuggestion != nil || (watchlist?.lists.count ?? 0) > 1 {
                 localModifiedAt = localModifiedAt ?? Date()
                 await save()
             }
             return
+        }
+
+        // Watchlists merge whichever side is newer, so a device that hasn't
+        // seen a list yet can't save over it.
+        if let lists = remote.watchlists {
+            watchlist?.applyRemoteLists(lists, deleted: remote.deletedWatchlists)
         }
 
         if let local = localModifiedAt {
@@ -118,7 +131,9 @@ final class ProfileSettingsCloudSync {
         } else {
             // First sync on this device: combine rather than overwrite.
             let merged = ProfileSettingsSnapshot.merged(local: sites.sites, remote: remote.sites)
-            apply(ProfileSettingsSnapshot(sites: merged, jellyfin: remote.jellyfin, modifiedAt: remote.modifiedAt))
+            var combined = remote
+            combined.sites = merged
+            apply(combined)
             if merged != remote.sites {
                 localModifiedAt = Date()
                 await save()
@@ -130,6 +145,9 @@ final class ProfileSettingsCloudSync {
         sites.replaceSites(snapshot.sites)
         if !jellyfin.isSignedIn {
             jellyfin.applySuggestion(snapshot.jellyfin)
+        }
+        if let lists = snapshot.watchlists {
+            watchlist?.applyRemoteLists(lists, deleted: snapshot.deletedWatchlists)
         }
         localModifiedAt = snapshot.modifiedAt
     }
@@ -153,6 +171,10 @@ final class ProfileSettingsCloudSync {
         record[Field.sites] = try? encoder.encode(sites.sites)
         let jellyfinData: Data? = jellyfin.currentSuggestion.flatMap { try? encoder.encode($0) }
         record[Field.jellyfin] = jellyfinData
+        if let watchlist {
+            record[Field.watchlists] = try? encoder.encode(watchlist.lists)
+            record[Field.deletedWatchlists] = try? encoder.encode(Array(watchlist.deletedListIDs))
+        }
         record[Field.modifiedAt] = localModifiedAt ?? Date()
 
         do {
@@ -178,6 +200,13 @@ final class ProfileSettingsCloudSync {
         let jellyfin = (record[Field.jellyfin] as? Data)
             .flatMap { try? JSONDecoder().decode(JellyfinServerSuggestion.self, from: $0) }
         let modifiedAt = record[Field.modifiedAt] as? Date ?? .distantPast
-        return ProfileSettingsSnapshot(sites: sites, jellyfin: jellyfin, modifiedAt: modifiedAt)
+        let watchlists = (record[Field.watchlists] as? Data)
+            .flatMap { try? JSONDecoder().decode([WatchlistList].self, from: $0) }
+        var snapshot = ProfileSettingsSnapshot(
+            sites: sites, jellyfin: jellyfin, modifiedAt: modifiedAt, watchlists: watchlists
+        )
+        snapshot.deletedWatchlists = (record[Field.deletedWatchlists] as? Data)
+            .flatMap { try? JSONDecoder().decode([UUID].self, from: $0) } ?? []
+        return snapshot
     }
 }

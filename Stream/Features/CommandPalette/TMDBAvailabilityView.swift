@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct TMDBAvailabilityView: View {
+    @State private var showsOtherServices = false
+    @State private var libraryItem: JellyfinItem?
     @Bindable var model: AppModel
     let media: TMDBMediaResult
     let onBack: () -> Void
@@ -15,6 +17,7 @@ struct TMDBAvailabilityView: View {
             Divider()
             content
         }
+        .task(id: media.id) { await model.ratings.load(for: media) }
         // Direct links to the title, so services open on it rather than a
         // search.
         .task(id: "\(media.mediaType.rawValue)/\(media.id)/\(search.selectedRegion)") {
@@ -73,7 +76,10 @@ struct TMDBAvailabilityView: View {
 
     @ViewBuilder
     private var content: some View {
-        if search.isLoadingProviders {
+        if let rating = model.ratings.ratings(for: media)?.ageRating, !model.ageLimit.allows(rating) {
+            AgeLimitedView(title: media.title, rating: rating)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if search.isLoadingProviders {
             ProgressView("Loading availability…")
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if let error = search.errorMessage {
@@ -104,6 +110,27 @@ struct TMDBAvailabilityView: View {
                     )
                 )
 
+                RatingBadges(ratings: model.ratings.ratings(for: media))
+                    .task(id: media.id) { await model.ratings.load(for: media) }
+
+                HStack(spacing: 8) {
+                    WatchlistPicker(
+                        lists: model.watchlistStore.lists,
+                        selected: model.watchlistStore.lists(containing: media)
+                    ) { list in
+                        model.toggleWatchlist(media: media, list: list)
+                    } label: { isSaved in
+                        Label(
+                            isSaved ? "On Your Watchlist" : "Add to Watchlist",
+                            systemImage: isSaved ? "bookmark.fill" : "bookmark"
+                        )
+                    }
+                    .fixedSize()
+
+                    WatchlistPlacementToggle()
+                }
+                .buttonStyle(.bordered)
+
                 Text("Availability data by JustWatch")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -115,20 +142,60 @@ struct TMDBAvailabilityView: View {
                     EpisodePickUpView(model: model, media: media, links: links)
                 }
 
-                ForEach(TMDBOfferType.allCases) { type in
-                    if !availability[type].isEmpty {
-                        providerGroup(
-                            type,
-                            providers: availability[type]
-                        )
+                if let libraryItem {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("In Your Library").font(.headline)
+                        Button {
+                            model.openJellyfinItem(libraryItem, play: false)
+                        } label: {
+                            HStack(spacing: 12) {
+                                Image(systemName: "server.rack")
+                                    .frame(width: 44, height: 44)
+                                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(model.jellyfin.account?.serverName ?? "Jellyfin")
+                                    let caption = libraryItem.remainingLabel.map { "Resume · \($0)" }
+                                    Text(caption ?? "Play from your server")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Image(systemName: "play.circle")
+                                    .foregroundStyle(.secondary)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
 
-                if TMDBOfferType.allCases.allSatisfy({
-                    availability[$0].isEmpty
-                }) {
-                    Text("No offers are currently listed for this country.")
-                        .foregroundStyle(.secondary)
+                let mine = myOffers(in: availability)
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("On Your Services").font(.headline)
+                    if mine.isEmpty {
+                        Text(noneOfMineMessage(availability))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(mine, id: \.provider.id) { offer in
+                            providerButton(offer.provider, offerType: offer.type)
+                        }
+                    }
+                }
+
+                // Services you don't have stay folded away.
+                let otherTypes = TMDBOfferType.allCases.filter { !otherProviders(availability[$0]).isEmpty }
+                if !otherTypes.isEmpty {
+                    DisclosureGroup(isExpanded: $showsOtherServices) {
+                        VStack(alignment: .leading, spacing: 22) {
+                            ForEach(otherTypes) { type in
+                                providerGroup(type, providers: otherProviders(availability[type]))
+                            }
+                        }
+                        .padding(.top, 10)
+                    } label: {
+                        Text("Other Services (\(otherCount(availability)))")
+                            .font(.headline)
+                    }
                 }
 
                 if let link = availability.link {
@@ -139,6 +206,22 @@ struct TMDBAvailabilityView: View {
             .padding(24)
             .frame(maxWidth: .infinity)
         }
+        .task(id: media.id) { await findInLibrary() }
+        // Nothing on your services: start with the other ways to watch open.
+        .onAppear {
+            if myOffers(in: availability).isEmpty {
+                showsOtherServices = true
+            }
+        }
+    }
+
+    /// The same title in the Jellyfin library, if it's there.
+    private func findInLibrary() async {
+        libraryItem = nil
+        guard let client = model.jellyfin.client, let userID = model.jellyfin.account?.userID,
+              let results = try? await client.search(term: media.title, userID: userID)
+        else { return }
+        libraryItem = JellyfinLibraryMatch.item(for: media, in: results)
     }
 
     private func providerGroup(
@@ -153,7 +236,33 @@ struct TMDBAvailabilityView: View {
         }
     }
 
-    private func providerButton(_ provider: TMDBProvider) -> some View {
+    /// Offers on services you've set up, one per service, best kind first
+    /// (subscription before rent or buy).
+    private func myOffers(in availability: TMDBWatchAvailability) -> [(type: TMDBOfferType, provider: TMDBProvider)] {
+        var seen = Set<TMDBProvider.ID>()
+        return TMDBOfferType.allCases.flatMap { type in
+            availability[type]
+                .filter { model.site(for: $0) != nil && seen.insert($0.id).inserted }
+                .map { (type: type, provider: $0) }
+        }
+    }
+
+    private func otherProviders(_ providers: [TMDBProvider]) -> [TMDBProvider] {
+        providers.filter { model.site(for: $0) == nil }
+    }
+
+    private func otherCount(_ availability: TMDBWatchAvailability) -> Int {
+        Set(TMDBOfferType.allCases.flatMap { otherProviders(availability[$0]).map(\.id) }).count
+    }
+
+    private func noneOfMineMessage(_ availability: TMDBWatchAvailability) -> String {
+        if TMDBOfferType.allCases.allSatisfy({ availability[$0].isEmpty }) {
+            return "No offers are currently listed for this country."
+        }
+        return "Not on any of your services in this country."
+    }
+
+    private func providerButton(_ provider: TMDBProvider, offerType: TMDBOfferType? = nil) -> some View {
         let site = model.site(for: provider)
         let titleLink = model.titleLink(for: provider, media: media)
         let canOpen = site != nil && (titleLink != nil || site?.isTMDBProviderActionable == true)
@@ -168,7 +277,11 @@ struct TMDBAvailabilityView: View {
                 )
                 VStack(alignment: .leading, spacing: 2) {
                     Text(provider.name)
-                    Text(providerDescription(for: site, opensTitle: titleLink != nil))
+                    Text(
+                        [offerType?.rawValue, providerDescription(for: site, opensTitle: titleLink != nil)]
+                            .compactMap { $0 }
+                            .joined(separator: " · ")
+                    )
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

@@ -11,33 +11,45 @@ struct SidebarView: View {
     @State private var renamingItem: ContinueWatchingItem?
     @State private var pendingDeletion: SidebarDeletion?
     @State private var showingWatchlistImporter = false
-    @State private var showingAddWatchlistItem = false
     @State private var editingWatchlistItem: WatchlistItem?
     @State private var identificationTarget: MediaIdentificationTarget?
     @State private var importURL: URL?
     @State private var importMessage: String?
     @State private var sitesExpanded = true
-    @State private var continueWatchingExpanded = true
-    @State private var watchlistExpanded = true
     @State private var jellyfinExpanded = true
+    @State private var serverMessage: String?
+    @State private var isNamingNewWatchlist = false
+    @AppStorage(SettingsView.tabKey) private var settingsTab = "general"
+    @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         List(selection: selectionBinding) {
             searchButton
             Label("Home", systemImage: "house")
                 .tag(SidebarSelection.home)
+            watchlistSection
             sitesSection
             jellyfinSection
-            continueWatchingSection
-            watchlistSection
         }
         .listStyle(.sidebar)
         .frame(minWidth: 240)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            ProfileSwitcher(current: model.profile, onSwitch: switchProfile)
+            ProfileSwitcher(
+                current: model.profile,
+                onSwitch: switchProfile,
+                onSetUpServices: setUpServices,
+                onNewWatchlist: { isNamingNewWatchlist = true },
+                onImportLetterboxd: { showingWatchlistImporter = true }
+            )
         }
         .task(id: model.jellyfin.account) {
             await model.jellyfin.refreshLibraries()
+            // A server on this Mac that isn't running gets started.
+            if model.jellyfin.librariesError != nil {
+                await model.startJellyfinIfNeeded()
+            }
+            // Then look for anything added since last time.
+            await model.refreshJellyfin()
         }
         .sheet(item: $editingSite) { site in
             SiteEditorView(
@@ -49,15 +61,6 @@ struct SidebarView: View {
             RenameContinueWatchingView(item: item) { title in
                 model.continueWatchingStore.rename(id: item.id, to: title)
                 model.mediaIdentification.identifyInBackground(.continueWatching(item.id))
-            }
-        }
-        .sheet(isPresented: $showingAddWatchlistItem) {
-            WatchlistItemEditorView { title, year, url in
-                model.addWatchlistItem(
-                    title: title,
-                    year: year,
-                    url: url
-                )
             }
         }
         .sheet(item: $editingWatchlistItem) { item in
@@ -131,6 +134,15 @@ struct SidebarView: View {
         } message: { message in
             Text(message)
         }
+        .alert(
+            "Jellyfin",
+            isPresented: isPresenting($serverMessage),
+            presenting: serverMessage
+        ) { _ in
+            Button("OK") { serverMessage = nil }
+        } message: { message in
+            Text(message)
+        }
     }
 
     private var searchButton: some View {
@@ -143,11 +155,13 @@ struct SidebarView: View {
     }
 
     private var sitesSection: some View {
-        Section("Sites", isExpanded: $sitesExpanded) {
+        Section("Services", isExpanded: $sitesExpanded) {
             ForEach(model.siteStore.sites) { site in
                 SiteRow(site: site)
                     .tag(SidebarSelection.site(site.id))
                     .contextMenu {
+                        Button("Go to Home Page") { model.openHomePage(of: site) }
+                        Divider()
                         Button("Edit") { editingSite = site }
                         Divider()
                         Button("Delete", role: .destructive) {
@@ -155,105 +169,11 @@ struct SidebarView: View {
                         }
                     }
             }
-
-            Button {
-                showingAddSite = true
-            } label: {
-                Label("Add Site", systemImage: "plus")
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-
-            Button(action: setUpServices) {
-                Label("Set Up Services…", systemImage: "square.grid.2x2")
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-        }
-    }
-
-    @ViewBuilder
-    private var continueWatchingSection: some View {
-        if !model.continueWatchingStore.sortedItems.isEmpty {
-            Section(
-                "Continue Watching",
-                isExpanded: $continueWatchingExpanded
-            ) {
-                ForEach(model.continueWatchingStore.sortedItems) { item in
-                    ContinueWatchingRow(
-                        item: item,
-                        site: site(for: item),
-                        needsReview: model.mediaIdentification.needsReview(.continueWatching(item.id))
-                    )
-                    .tag(SidebarSelection.continueWatching(item.id))
-                    .contextMenu {
-                        MediaIdentificationMenu(
-                            target: .continueWatching(item.id),
-                            coordinator: model.mediaIdentification
-                        ) {
-                            identificationTarget = .continueWatching(item.id)
-                        }
-                        Divider()
-                        Button("Rename") { renamingItem = item }
-                        Divider()
-                        Button("Remove", role: .destructive) {
-                            pendingDeletion = .continueWatching(item)
-                        }
-                    }
-                }
-            }
         }
     }
 
     private var watchlistSection: some View {
-        Section("Watchlist", isExpanded: $watchlistExpanded) {
-            ForEach(model.watchlistStore.items) { item in
-                WatchlistRow(item: item, needsReview: model.mediaIdentification.needsReview(.watchlist(item.id)))
-                    .tag(SidebarSelection.watchlistItem(item.id))
-                    .contextMenu { watchlistContextMenu(for: item) }
-            }
-
-            Button {
-                showingAddWatchlistItem = true
-            } label: {
-                Label("Add Movie", systemImage: "plus")
-                    .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            Button {
-                showingWatchlistImporter = true
-            } label: {
-                Label(
-                    importURL != nil ? "Matching films…" : "Import Letterboxd CSV…",
-                    systemImage: "square.and.arrow.down"
-                )
-                .foregroundStyle(.secondary)
-            }
-            .buttonStyle(.plain)
-            .disabled(importURL != nil)
-        }
-    }
-
-    @ViewBuilder
-    private func watchlistContextMenu(for item: WatchlistItem) -> some View {
-        MediaIdentificationMenu(target: .watchlist(item.id), coordinator: model.mediaIdentification) {
-            identificationTarget = .watchlist(item.id)
-        }
-        Divider()
-        Button("Find Providers") {
-            model.showCommandPalette(query: item.title)
-        }
-
-        Divider()
-
-        if item.source == .custom {
-            Button("Edit") { editingWatchlistItem = item }
-            Divider()
-        }
-
-        Button("Remove", role: .destructive) {
-            pendingDeletion = .watchlistItem(item)
-        }
+        SidebarWatchlistSections(model: model, isImporting: importURL != nil, isNamingNewList: $isNamingNewWatchlist)
     }
 
     private var selectionBinding: Binding<SidebarSelection?> {
@@ -313,18 +233,50 @@ struct SidebarView: View {
 
 private extension SidebarView {
     @ViewBuilder
+    var jellyfinServerMenu: some View {
+        Button("Reload") {
+            Task { await model.jellyfin.refreshLibraries() }
+        }
+        Button("Scan Server for New Files") {
+            Task { serverMessage = await model.jellyfin.scanServer() }
+        }
+        if JellyfinLauncher.canStart(model.jellyfin.account) {
+            Divider()
+            Button("Start Jellyfin") {
+                Task { await model.startJellyfinIfNeeded() }
+            }
+            .disabled(model.isStartingJellyfin)
+        }
+    }
+
+    @ViewBuilder
     var jellyfinSection: some View {
         if let account = model.jellyfin.account {
             Section(account.serverName ?? "Jellyfin", isExpanded: $jellyfinExpanded) {
                 Label("Continue Watching", systemImage: "play.circle")
                     .tag(SidebarSelection.jellyfin(.watching))
+                    .contextMenu { jellyfinServerMenu }
 
                 ForEach(model.jellyfin.libraries) { library in
                     Label(library.displayTitle, systemImage: library.librarySystemImage)
                         .tag(SidebarSelection.jellyfin(.library(id: library.id)))
+                        .contextMenu { jellyfinServerMenu }
                 }
 
-                if let error = model.jellyfin.librariesError {
+                if model.isStartingJellyfin {
+                    Label("Starting Jellyfin…", systemImage: "hourglass")
+                        .foregroundStyle(.secondary)
+                } else if let error = model.jellyfin.librariesError, JellyfinLauncher.canStart(model.jellyfin.account) {
+                    Button {
+                        Task { await model.startJellyfinIfNeeded() }
+                    } label: {
+                        Label("Jellyfin isn’t running. Start It", systemImage: "play.circle.fill")
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                    }
+                    .buttonStyle(.plain)
+                    .help(error)
+                } else if let error = model.jellyfin.librariesError {
                     Button {
                         Task { await model.jellyfin.refreshLibraries() }
                     } label: {
@@ -335,6 +287,17 @@ private extension SidebarView {
                     .buttonStyle(.plain)
                     .help("Try again")
                 }
+            }
+        } else {
+            Section("Jellyfin") {
+                Button {
+                    settingsTab = "jellyfin"
+                    openSettings()
+                } label: {
+                    Label("Connect Jellyfin…", systemImage: "server.rack")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
             }
         }
     }

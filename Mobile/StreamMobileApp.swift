@@ -64,6 +64,20 @@ final class MobileModel {
     let availability: ServiceAvailabilityModel
     let titleLinks = TitleLinksModel()
     let schedules = ShowScheduleModel()
+    /// IMDb and Rotten Tomatoes scores, when an OMDb key is set.
+    let ratings = TitleRatingsModel()
+    let searchHistory: MobileSearchHistory
+    /// Watched, favorite, watchlist and delete for library items, shared by
+    /// every screen.
+    let libraryActions: JellyfinLibraryActions
+    /// Library items for watchlist entries added from Jellyfin, by ID, for
+    /// their posters.
+    private(set) var watchlistLibraryItems: [String: JellyfinItem] = [:]
+    /// The highest age rating this profile may see.
+    var ageLimit: AgeRatingLimit = .none {
+        didSet { ageLimitDidChange(from: oldValue) }
+    }
+
     private(set) var watchlistSync: WatchlistCloudSync?
     private(set) var settingsSync: ProfileSettingsCloudSync?
 
@@ -79,11 +93,14 @@ final class MobileModel {
             fileStore: JSONFileStore(fileName: "letterboxd-watchlist.json", folderName: folder)
         )
         jellyfin = JellyfinConnection(profile: profile, userDefaults: userDefaults)
+        searchHistory = MobileSearchHistory(profile: profile, userDefaults: userDefaults)
+        ageLimit = AgeRatingLimit.stored(for: profile, in: userDefaults)
+        libraryActions = JellyfinLibraryActions(connection: jellyfin, watchlist: watchlist)
         trakt = TraktConnection(profile: profile, userDefaults: userDefaults)
         let client = TMDBClient()
         tmdbClient = client
         search = TMDBSearchModel(client: client, userDefaults: userDefaults)
-        availability = ServiceAvailabilityModel(client: client)
+        availability = ServiceAvailabilityModel(client: client, cache: ServiceAvailabilityModel.savedCache())
 
         if isICloudSyncPreferred {
             startICloudSync()
@@ -93,7 +110,9 @@ final class MobileModel {
 
     private func startICloudSync() {
         watchlistSync = WatchlistCloudSync(store: watchlist, profile: profile)
-        settingsSync = ProfileSettingsCloudSync(sites: services, jellyfin: jellyfin, profile: profile)
+        settingsSync = ProfileSettingsCloudSync(
+            sites: services, jellyfin: jellyfin, watchlist: watchlist, profile: profile
+        )
     }
 
     // MARK: Services
@@ -125,7 +144,42 @@ final class MobileModel {
             .map { MyServices.sites(streaming: $0, from: services.sites) }
     }
 
+    // MARK: Library
+
+    /// Reloads the library and has the server look for new files, then
+    /// reloads again once the scan has had time to find them.
+    func refreshLibrary() async {
+        guard jellyfin.isSignedIn else { return }
+        libraryActions.reload()
+        await jellyfin.refreshLibraries()
+        await refreshWatchlistFromLibrary()
+        await jellyfin.scanServerQuietly()
+        try? await Task.sleep(for: .seconds(8))
+        await jellyfin.refreshLibraries()
+        libraryActions.reload()
+    }
+
     // MARK: Watchlist
+
+    /// Brings entries added from Jellyfin up to date and loads their
+    /// posters.
+    func refreshWatchlistFromLibrary() async {
+        guard let client = jellyfin.client, let userID = jellyfin.account?.userID else { return }
+        let found = await watchlist.refreshJellyfinEntries(client: client, userID: userID)
+        if !found.isEmpty {
+            watchlistLibraryItems = found
+        }
+    }
+
+    /// A watchlist entry's poster: TMDB's, or the library's.
+    func posterURL(for item: WatchlistItem) -> URL? {
+        if let path = item.tmdbMetadata?.posterPath {
+            return search.imageConfiguration?.posterURL(path: path)
+        }
+        return item.jellyfinItemID
+            .flatMap { watchlistLibraryItems[$0] }
+            .flatMap { jellyfin.client?.imageURL(for: $0, maxWidth: 400) }
+    }
 
     func watchlistItem(for media: TMDBMediaResult) -> WatchlistItem? {
         watchlist.item(for: media)
@@ -148,11 +202,12 @@ final class MobileModel {
         watchlist.recordEpisode(season: episode.season, episode: episode.number, title: episode.title, of: media)
     }
 
-    func toggleWatchlist(_ media: TMDBMediaResult) {
-        if let item = watchlistItem(for: media) {
+    /// Adds a title to a list, or takes it off if it's there.
+    func toggleWatchlist(_ media: TMDBMediaResult, list: UUID = WatchlistList.mainID) {
+        if let item = watchlist.item(for: media, in: list) {
             watchlist.remove(id: item.id)
         } else {
-            let item = watchlist.add(title: media.title, year: media.year.flatMap(Int.init), url: nil)
+            let item = watchlist.add(title: media.title, year: media.year.flatMap(Int.init), url: nil, list: list)
             watchlist.associate(id: item.id, with: media)
         }
     }
@@ -186,5 +241,12 @@ final class MobileModel {
             settingsSync?.stop()
             settingsSync = nil
         }
+    }
+}
+
+extension MobileModel {
+    func ageLimitDidChange(from oldValue: AgeRatingLimit) {
+        guard ageLimit != oldValue else { return }
+        ageLimit.save(for: profile, in: userDefaults)
     }
 }

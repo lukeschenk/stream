@@ -67,7 +67,7 @@ struct JellyfinSettingsView: View {
     @ViewBuilder
     private var signInForm: some View {
         Section {
-            TextField("Server", text: $serverAddress, prompt: Text("http://192.168.1.20:8096"))
+            TextField("Server", text: $serverAddress, prompt: Text("Address, like myserver.local:8096"))
             TextField("Username", text: $username)
                 .textContentType(.username)
             SecureField("Password", text: $password)

@@ -9,8 +9,7 @@ struct BrowserToolbar: ToolbarContent {
     var body: some ToolbarContent {
         navigationItems
         browserTitleItem
-        watchlistItem
-        continueWatchingItem
+        addItem
         commandPaletteItem
     }
 }
@@ -52,48 +51,46 @@ private extension BrowserToolbar {
 
     var browserTitleItem: some ToolbarContent {
         ToolbarItem(placement: .principal) {
-            if model.destinationURL != nil {
-                BrowserTitleView(
-                    title: displayedTitle,
-                    url: session.page.url
-                )
+            // Just what's playing: the window title already names the
+            // service, and the address is in the tooltip.
+            if model.destinationURL != nil, let title = shownTitle {
+                BrowserTitleView(title: title, url: session.page.url)
             }
         }
     }
 
-    var watchlistItem: some ToolbarContent {
+    /// One + menu for saving the page: to a watchlist, or to Continue
+    /// Watching. Keeps the toolbar narrow enough not to overflow.
+    var addItem: some ToolbarContent {
         ToolbarItem(placement: .primaryAction) {
-            Button(action: toggleWatchlist) {
-                Image(
-                    systemName: currentPageIsOnWatchlist
-                        ? "bookmark.fill"
-                        : "bookmark"
-                )
-            }
-            .disabled(!canSaveCurrentPage)
-            .help(
-                currentPageIsOnWatchlist
-                    ? "Remove from Watchlist"
-                    : "Add to Watchlist"
-            )
-        }
-    }
+            Menu {
+                Section("Add to Watchlist") {
+                    ForEach(model.watchlistStore.lists) { list in
+                        Toggle(list.name, isOn: Binding(
+                            get: { currentPageLists.contains(list.id) },
+                            set: { _ in toggleWatchlist(list: list.id) }
+                        ))
+                        .keyboardShortcut(list.isMain ? KeyboardShortcut("d", modifiers: .command) : nil)
+                    }
+                }
+                .disabled(!canAddCurrentPageToWatchlist)
 
-    var continueWatchingItem: some ToolbarContent {
-        ToolbarItem(placement: .primaryAction) {
-            Button(action: toggleContinueWatching) {
-                Image(
-                    systemName: currentPageIsSaved
-                        ? "play.rectangle.fill"
-                        : "play.rectangle"
-                )
+                Divider()
+
+                Toggle("Continue Watching", isOn: Binding(
+                    get: { currentPageIsSaved },
+                    set: { _ in toggleContinueWatching() }
+                ))
+                .disabled(!canSaveCurrentPage)
+            } label: {
+                // Always a plus; the menu ticks where the page is saved.
+                Label("Save", systemImage: "plus")
             }
+            .menuIndicator(.hidden)
             .disabled(!canSaveCurrentPage)
-            .help(
-                currentPageIsSaved
-                    ? "Remove from Continue Watching"
-                    : "Save to Continue Watching"
-            )
+            .help(canAddCurrentPageToWatchlist
+                ? "Add to a watchlist or Continue Watching"
+                : "Save to Continue Watching, or open a movie or show to add it to a watchlist")
         }
     }
 
@@ -104,8 +101,7 @@ private extension BrowserToolbar {
             } label: {
                 Label("Command Palette", systemImage: "magnifyingglass")
             }
-            .keyboardShortcut("k", modifiers: .command)
-            .help("Search Actions, Movies, and TV Shows")
+            .help("Search Actions, Movies, and TV Shows (⌘K)")
         }
     }
 
@@ -117,18 +113,22 @@ private extension BrowserToolbar {
         showsLoadingIndicator ? "Stop Loading" : "Reload"
     }
 
-    var displayedTitle: String {
-        pageTitle ?? fallbackTitle
-    }
-
-    var fallbackTitle: String {
-        model.selectedContinueWatchingItem?.title
-            ?? model.selectedSite?.name
-            ?? "Stream"
+    /// The page's title without the service's name, or nil on pages that are
+    /// only the service, like its home page.
+    var shownTitle: String? {
+        guard let pageTitle else { return model.selectedContinueWatchingItem?.title }
+        guard let site = model.selectedSite else { return pageTitle }
+        let cleaned = ServiceTitlePage.cleanTitle(pageTitle, siteName: site.name)
+        return cleaned.caseInsensitiveCompare(site.name) == .orderedSame ? nil : cleaned
     }
 
     var canSaveCurrentPage: Bool {
         session.page.url != nil && pageTitle != nil
+    }
+
+    /// Only a movie or show's page can be added, not a home or search page.
+    var canAddCurrentPageToWatchlist: Bool {
+        canSaveCurrentPage && (currentPageIsOnWatchlist || ServiceTitlePage.isTitlePage(session.page.url))
     }
 
     var pageTitle: String? {
@@ -163,9 +163,14 @@ private extension BrowserToolbar {
         model.toggleContinueWatching(title: pageTitle, url: url)
     }
 
-    func toggleWatchlist() {
+    func toggleWatchlist(list: UUID) {
         guard let url = session.page.url, let pageTitle else { return }
-        model.toggleWatchlist(title: pageTitle, url: url)
+        model.toggleWatchlist(title: pageTitle, url: url, list: list)
+    }
+
+    var currentPageLists: Set<UUID> {
+        guard let url = session.page.url else { return [] }
+        return model.watchlistStore.lists(containing: url)
     }
 }
 

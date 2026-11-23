@@ -2,45 +2,35 @@ import SwiftUI
 
 struct HomeView: View {
     let model: AppModel
-    private enum WeeklyState {
-        case loading
-        case loaded([TMDBMediaResult])
-        case failed(String)
-    }
-
-    @State private var weeklyState: WeeklyState = .loading
-    @State private var loadRequest = 0
-    @State private var featuredID: Int?
-
-    private var weekly: [TMDBMediaResult] {
-        guard case let .loaded(movies) = weeklyState else { return [] }
-        return movies
-    }
-
-    private var featured: TMDBMediaResult? {
-        weekly.first { $0.id == featuredID } ?? weekly.first
-    }
+    @State private var jellyfinResume: [JellyfinItem] = []
+    @State private var jellyfinNextUp: [JellyfinItem] = []
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
-                if let featured {
-                    HomeFeature(
-                        media: featured,
-                        artworkURL: model.tmdbSearch.imageConfiguration?.backdropURL(path: featured.backdropPath),
-                        position: (weekly.firstIndex(of: featured) ?? 0) + 1,
-                        count: weekly.count,
-                        previous: { changeFeature(by: -1) },
-                        next: { changeFeature(by: 1) },
-                        action: { model.openWeeklyPick(featured) }
+                // What you were last watching, or what's up next, leads.
+                if let latest = jellyfinResume.first ?? jellyfinNextUp.first {
+                    HomeJellyfinHero(
+                        item: latest,
+                        label: jellyfinResume.isEmpty ? "Up Next" : "Continue Watching",
+                        artworkURL: model.jellyfin.client?.backdropURL(for: latest, maxWidth: 1920),
+                        resume: { model.openJellyfinItem(latest, play: true) },
+                        details: { model.openJellyfinItem(latest, play: false) }
                     )
                 }
-                continueWatchingShelf
-                weeklyShelf
+                HomeContinueRow(
+                    model: model,
+                    resume: jellyfinResume,
+                    nextUp: jellyfinNextUp,
+                    featuredID: (jellyfinResume.first ?? jellyfinNextUp.first)?.id
+                ) { item in
+                    model.jellyfin.hideFromNextUp(item)
+                    jellyfinNextUp.removeAll { $0.id == item.id }
+                }
                 watchlistShelf
             }
             .padding(.bottom, 32)
-            .padding(.top, featured == nil ? 24 : 0)
+            .padding(.top, jellyfinResume.isEmpty && jellyfinNextUp.isEmpty ? 24 : 0)
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .toolbar {
@@ -51,61 +41,46 @@ struct HomeView: View {
                 .help("Find a movie or TV show")
             }
         }
-        .task(id: loadRequest) { await loadWeekly() }
-    }
-
-    @ViewBuilder
-    private var weeklyShelf: some View {
-        switch weeklyState {
-        case .loading:
-            ProgressView("Loading this week’s picks…").padding(.horizontal, 32)
-        case let .failed(message):
-            VStack(alignment: .leading, spacing: 10) {
-                Text(message).foregroundStyle(.secondary)
-                Button("Retry") { loadRequest += 1 }
-            }
-            .padding(.horizontal, 32)
-        case let .loaded(movies):
-            if movies.isEmpty {
-                information("No picks available this week.")
-            } else {
-                HomeShelf(title: "Stream Weekly") {
-                    ForEach(movies) { media in
-                        card(media, actionLabel: "Find Providers") { model.openWeeklyPick(media) }
-                    }
-                }
-            }
+        .task {
+            await StreamNotifier.shared.checkFollowedShows(in: model.watchlistStore, schedules: model.showSchedules)
+        }
+        .task(id: HomeJellyfinKey(account: model.jellyfin.account, refresh: model.jellyfinRefreshCount)) {
+            await loadJellyfin()
+        }
+        .refreshShortcut {
+            Task { await model.refreshJellyfin() }
         }
     }
 
-    private var continueWatchingShelf: some View {
-        let items = model.continueWatchingStore.sortedItems.compactMap { item in
-            item.tmdbMetadata.map { (id: item.id, media: $0) }
+    private func loadJellyfin() async {
+        guard let client = model.jellyfin.client, let userID = model.jellyfin.account?.userID else {
+            jellyfinResume = []
+            jellyfinNextUp = []
+            return
         }
-        return Group {
-            if items.isEmpty {
-                information("Identify a saved title from the sidebar to see it in Continue Watching.")
-            } else {
-                HomeShelf(title: "Continue Watching") {
-                    ForEach(items, id: \.id) { item in
-                        card(item.media, actionLabel: "Open Saved Page", showsPlayIcon: true) {
-                            model.select(.continueWatching(item.id))
-                        }
-                    }
-                }
-            }
-        }
+        async let resume = client.resumeItems(userID: userID)
+        async let nextUp = client.nextUp(userID: userID)
+        let loadedResume = (try? await resume) ?? []
+        let loadedNextUp = model.jellyfin.withoutHiddenNextUp((try? await nextUp) ?? [])
+        guard !Task.isCancelled else { return }
+        jellyfinResume = loadedResume
+        jellyfinNextUp = loadedNextUp
     }
 
+    /// One row per watchlist.
     private var watchlistShelf: some View {
-        let items = model.watchlistStore.items.compactMap { item in
+        ForEach(model.watchlistStore.lists) { list in
+            watchlistShelf(for: list)
+        }
+    }
+
+    private func watchlistShelf(for list: WatchlistList) -> some View {
+        let items = model.watchlistStore.items(in: list.id).compactMap { item in
             item.tmdbMetadata.map { (id: item.id, media: $0) }
         }
         return Group {
-            if items.isEmpty {
-                information("Add or import titles, then identify them from the sidebar to see them in Watchlist.")
-            } else {
-                HomeShelf(title: "Watchlist") {
+            if !items.isEmpty {
+                HomeShelf(title: model.watchlistStore.lists.count > 1 ? list.name : "Watchlist") {
                     ForEach(items, id: \.id) { item in
                         card(item.media, actionLabel: "Find Providers") { showProviders(for: item.media) }
                     }
@@ -129,31 +104,9 @@ struct HomeView: View {
         )
     }
 
-    private func information(_ message: String) -> some View {
-        Text(message).foregroundStyle(.secondary).padding(.horizontal, 32)
-    }
-
-    private func changeFeature(by offset: Int) {
-        guard !weekly.isEmpty else { return }
-        let index = weekly.firstIndex { $0.id == featured?.id } ?? 0
-        featuredID = weekly[(index + offset + weekly.count) % weekly.count].id
-    }
-
     private func showProviders(for media: TMDBMediaResult) {
         model.showCommandPalette(query: media.title)
         model.tmdbSearch.select(media)
-    }
-
-    private func loadWeekly() async {
-        weeklyState = .loading
-        do {
-            let movies = try await model.tmdbClient.weeklyMovies()
-            try Task.checkCancellation()
-            weeklyState = .loaded(movies)
-        } catch {
-            guard !Task.isCancelled else { return }
-            weeklyState = .failed("Couldn’t load Stream Weekly. \(error.localizedDescription)")
-        }
     }
 }
 
@@ -162,7 +115,7 @@ private enum HomeShelfLayout {
     static let spacing: CGFloat = 20
 }
 
-private struct HomeShelf<Content: View>: View {
+struct HomeShelf<Content: View>: View {
     let title: String
     @ViewBuilder let content: Content
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -227,56 +180,6 @@ struct HomeShelfScrollMetrics: Equatable {
         let cardStride = HomeShelfLayout.posterWidth + HomeShelfLayout.spacing
         let pageWidth = max(cardStride, viewportWidth - cardStride)
         return min(maximumOffset, max(0, offset + direction * pageWidth))
-    }
-}
-
-private struct HomeFeature: View {
-    let media: TMDBMediaResult
-    let artworkURL: URL?
-    let position: Int
-    let count: Int
-    let previous: () -> Void
-    let next: () -> Void
-    let action: () -> Void
-
-    var body: some View {
-        Color.black
-            .frame(height: 360)
-            .overlay {
-                HomeArtwork(url: artworkURL, contentMode: .fill, placeholderTitle: nil)
-            }
-            .overlay {
-                LinearGradient(colors: [.black.opacity(0.8), .clear], startPoint: .leading, endPoint: .trailing)
-                LinearGradient(colors: [.clear, .black.opacity(0.8)], startPoint: .center, endPoint: .bottom)
-            }
-            .overlay(alignment: .bottomLeading) {
-                VStack(alignment: .leading, spacing: 12) {
-                    Text("This Week’s Pick").font(.subheadline.weight(.medium))
-                    Text(media.title).font(.largeTitle.bold()).lineLimit(2)
-                    Text([media.year, media.mediaType == .movie ? "Movie" : "TV Show"]
-                        .compactMap(\.self).joined(separator: " · "))
-                        .foregroundStyle(.secondary)
-                    Button("Where to Watch", systemImage: "play.fill", action: action)
-                        .buttonStyle(.bordered)
-                        .controlSize(.large)
-                }
-                .frame(maxWidth: 600, alignment: .leading)
-                .padding(32)
-            }
-            .overlay(alignment: .topTrailing) {
-                if count > 1 {
-                    ControlGroup {
-                        Button("Previous Pick", systemImage: "chevron.left", action: previous)
-                        Button("Next Pick", systemImage: "chevron.right", action: next)
-                    }
-                    .labelStyle(.iconOnly)
-                    .help("Weekly pick \(position) of \(count)")
-                    .padding(24)
-                }
-            }
-            .environment(\.colorScheme, .dark)
-            .foregroundStyle(.white)
-            .clipped()
     }
 }
 
@@ -357,4 +260,9 @@ private struct HomeArtwork: View {
             }
             .accessibilityHidden(true)
     }
+}
+
+private struct HomeJellyfinKey: Equatable {
+    let account: JellyfinAccount?
+    let refresh: Int
 }

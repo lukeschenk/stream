@@ -12,7 +12,8 @@ struct ContinueWatchingRow: View {
                     .lineLimit(1)
 
                 if needsReview {
-                    Text("Needs identification").font(.caption).foregroundStyle(.secondary)
+                    Text("Pick a match").font(.caption).foregroundStyle(.secondary)
+                        .help("Stream couldn’t tell which title this is. Right-click and choose Identify…")
                 }
                 if let site {
                     Text(site.name)

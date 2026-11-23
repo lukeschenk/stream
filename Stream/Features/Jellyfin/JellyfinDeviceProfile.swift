@@ -150,4 +150,29 @@ nonisolated struct JellyfinDeviceProfile: Encodable, Sendable {
             SubtitleProfile(format: "mov_text", method: "Embed")
         ]
     )
+
+    /// For saving to the phone: always converted to H.264 HLS at about
+    /// 720p, roughly 1.3 GB an hour, which iOS downloads and plays offline.
+    static let download = JellyfinDeviceProfile(
+        name: "Stream (Download)",
+        maxStreamingBitrate: 3_000_000,
+        maxStaticBitrate: 3_000_000,
+        directPlayProfiles: [],
+        transcodingProfiles: [
+            TranscodingProfile(
+                container: "mp4",
+                type: "Video",
+                videoCodec: "h264",
+                audioCodec: "aac",
+                protocol: "hls",
+                context: "Streaming",
+                maxAudioChannels: "2",
+                minSegments: 2,
+                breakOnNonKeyFrames: true,
+                enableSubtitlesInManifest: false
+            )
+        ],
+        codecProfiles: [],
+        subtitleProfiles: []
+    )
 }

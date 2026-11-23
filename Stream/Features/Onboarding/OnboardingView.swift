@@ -15,6 +15,7 @@ struct OnboardingView: View {
     @State private var providers: [TMDBProvider] = []
     @State private var isLoadingProviders = true
     @State private var selection: Set<StreamingService.ID> = []
+    @State private var isAddingSite = false
 
     private var search: TMDBSearchModel {
         model.tmdbSearch
@@ -39,6 +40,9 @@ struct OnboardingView: View {
         }
         .frame(width: 660, height: 580)
         .task { await loadProviders() }
+        .sheet(isPresented: $isAddingSite) {
+            SiteEditorView(model: model, mode: .add)
+        }
     }
 
     // MARK: Services
@@ -82,9 +86,12 @@ struct OnboardingView: View {
                     .padding(.vertical, 4)
                 }
 
-                Text("Don’t see one? You can add any website later with Add Site.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+                HStack {
+                    Text("Don’t see one? Add any website.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                    Button("Add a Site…") { isAddingSite = true }
+                }
             }
         }
         .padding(28)

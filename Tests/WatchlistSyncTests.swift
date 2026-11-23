@@ -43,10 +43,11 @@ struct WatchlistSyncTests {
         recorder.saved = []
         recorder.deleted = []
 
-        store.remove(id: first.id)
+        // New titles go on top, so removing the newest renumbers the older.
+        store.remove(id: second.id)
 
-        #expect(recorder.deleted == [[first.id]])
-        #expect(recorder.saved == [[second.id]])
+        #expect(recorder.deleted == [[second.id]])
+        #expect(recorder.saved == [[first.id]])
         #expect(store.items.first?.sourceOrder == 0)
     }
 
@@ -80,9 +81,10 @@ struct WatchlistSyncTests {
         #expect(recorder.saved.isEmpty)
         #expect(recorder.deleted.isEmpty)
 
-        // A later local edit only reports what changed since the remote apply.
+        // A later local edit only reports what changed since the remote apply:
+        // the new title, and the one it pushed down.
         let added = store.add(title: "Aftersun", year: 2022, url: nil)
-        #expect(recorder.saved == [[added.id]])
+        #expect(recorder.saved == [[added.id, remote.id]])
     }
 
     @Test func `remote items numbered alike keep a stable order`() {

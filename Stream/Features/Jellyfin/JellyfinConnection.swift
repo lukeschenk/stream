@@ -160,7 +160,7 @@ final class JellyfinConnection {
     var currentSuggestion: JellyfinServerSuggestion? {
         if let account {
             return JellyfinServerSuggestion(
-                serverAddress: account.serverURL.absoluteString,
+                serverAddress: (account.sharedServerURL ?? account.serverURL).absoluteString,
                 serverName: account.serverName,
                 userName: account.userName
             )
@@ -170,6 +170,24 @@ final class JellyfinConnection {
 
     func applySuggestion(_ suggestion: JellyfinServerSuggestion?) {
         self.suggestion = suggestion
+    }
+
+    /// When this device reaches the server at an address only it can use,
+    /// such as `localhost`, asks the server for its network address so other
+    /// devices get one that works.
+    func learnSharedServerURL(using client: JellyfinClient) async {
+        guard let account,
+              account.sharedServerURL == nil,
+              JellyfinClient.isLoopback(account.serverURL),
+              let info = try? await client.publicSystemInfo(),
+              let shared = info.localAddress.flatMap(JellyfinClient.serverURL(from:)),
+              !JellyfinClient.isLoopback(shared),
+              self.account?.serverURL == account.serverURL
+        else { return }
+
+        self.account?.sharedServerURL = shared
+        persistAccount()
+        accountChangeHandler?()
     }
 
     func signOut() async {
@@ -187,6 +205,8 @@ final class JellyfinConnection {
 
         isLoadingLibraries = true
         defer { isLoadingLibraries = false }
+
+        await learnSharedServerURL(using: client)
 
         do {
             libraries = try await client
@@ -278,7 +298,7 @@ private extension JellyfinConnection {
     }
 
     func makeClient(serverURL: URL, token: String?) -> JellyfinClient {
-        JellyfinClient(
+        var client = JellyfinClient(
             serverURL: serverURL,
             deviceID: deviceID,
             deviceName: deviceName,
@@ -286,6 +306,8 @@ private extension JellyfinConnection {
             accessToken: token,
             session: session
         )
+        client.ageLimit = AgeRatingLimit.stored(for: profile, in: userDefaults)
+        return client
     }
 
     func persistAccount() {

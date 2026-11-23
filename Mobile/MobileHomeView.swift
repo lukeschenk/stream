@@ -19,13 +19,7 @@ struct MobileHomeView: View {
                         .padding(.horizontal)
                 }
 
-                if !resume.isEmpty {
-                    jellyfinShelf("Continue Watching", items: resume)
-                }
-                upNextShelf
-                if !nextUp.isEmpty {
-                    jellyfinShelf("Next Up", items: nextUp)
-                }
+                MobileContinueRow(model: model, resume: resume, nextUp: nextUp)
                 if let errorMessage {
                     MobileErrorView(message: errorMessage) {
                         Task { await load() }
@@ -37,80 +31,62 @@ struct MobileHomeView: View {
             .padding(.vertical)
         }
         .navigationTitle(model.profile == .main ? "Home" : "\(model.profile.displayName) Home")
-        .task(id: jellyfin.account) { await load() }
+        .task(id: HomeLoadKey(account: jellyfin.account, revision: model.libraryActions.revision)) { await load() }
         #if os(iOS)
             .refreshable { await load() }
         #endif
     }
 
-    private func jellyfinShelf(_ title: String, items: [JellyfinItem]) -> some View {
-        MobileShelf(title: title) {
-            ForEach(items) { item in
-                JellyfinItemLink(item: item) {
-                    JellyfinCard(
-                        item: item,
-                        imageURL: jellyfin.client?.landscapeImageURL(for: item, maxWidth: 800),
-                        aspectRatio: 16 / 9,
-                        width: MobileLayout.landscapeWidth
-                    )
-                }
-            }
-        }
-    }
-
-    /// Streaming shows with an episode opened from Stream.
-    @ViewBuilder
-    private var upNextShelf: some View {
-        let shows = model.watchlist.showsInProgress.filter { $0.tmdbMetadata != nil }
-        if !shows.isEmpty {
-            MobileShelf(title: "Pick Up Where You Left Off") {
-                ForEach(shows) { item in
-                    if let media = item.tmdbMetadata {
-                        NavigationLink(value: MobileRoute.media(media)) {
-                            VStack(alignment: .leading, spacing: 6) {
-                                MobileMediaCard(
-                                    media: media,
-                                    posterURL: model.search.imageConfiguration?.posterURL(path: media.posterPath)
-                                )
-                                if let progress = item.progress {
-                                    Text("Last: \(progress.label)")
-                                        .font(.caption.weight(.medium))
-                                        .foregroundStyle(Color.accentColor)
-                                }
-                                if let upcoming = model.schedules.schedule(for: media)?.shortSummary() {
-                                    Text(upcoming)
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                        }
-                        .cardButtonStyle()
-                        .task { await model.schedules.load(for: media) }
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
+    /// One row per watchlist.
     private var watchlistShelf: some View {
-        let items = model.watchlist.items.compactMap(\.tmdbMetadata)
+        ForEach(model.watchlist.lists) { list in
+            watchlistShelf(for: list)
+        }
+    }
+
+    @ViewBuilder
+    private func watchlistShelf(for list: WatchlistList) -> some View {
+        let items = model.watchlist.items(in: list.id).filter { $0.tmdbMetadata != nil || $0.jellyfinItemID != nil }
         if !items.isEmpty {
-            MobileShelf(title: "Watchlist") {
-                ForEach(items) { media in
-                    NavigationLink(value: MobileRoute.media(media)) {
-                        MobileMediaCard(
-                            media: media,
-                            posterURL: model.search.imageConfiguration?.posterURL(path: media.posterPath)
-                        )
-                    }
-                    .cardButtonStyle()
+            MobileShelf(title: model.watchlist.lists.count > 1 ? list.name : "Watchlist") {
+                ForEach(items) { item in
+                    watchlistCard(item)
                 }
             }
+        }
+    }
+
+    /// A watchlist title: its library page if it came from Jellyfin, its
+    /// streaming page otherwise.
+    @ViewBuilder
+    private func watchlistCard(_ item: WatchlistItem) -> some View {
+        let label = VStack(alignment: .leading, spacing: 6) {
+            MobileArtwork(url: model.posterURL(for: item), aspectRatio: 2 / 3)
+            Text(item.title)
+                .font(.subheadline.weight(.medium))
+                .lineLimit(1)
+            if let year = item.year.map(String.init) ?? item.tmdbMetadata?.year {
+                Text(year)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: MobileLayout.posterWidth)
+
+        if let jellyfinID = item.jellyfinItemID, jellyfin.isSignedIn {
+            NavigationLink(
+                value: MobileRoute.jellyfinDetails(JellyfinItem(id: jellyfinID, name: item.title, type: "Movie"))
+            ) { label }
+                .cardButtonStyle()
+        } else if let media = item.tmdbMetadata {
+            NavigationLink(value: MobileRoute.media(media)) { label }
+                .cardButtonStyle()
         }
     }
 
     private func load() async {
+        Task { await model.refreshWatchlistFromLibrary() }
+        Task { await StreamNotifier.shared.checkFollowedShows(in: model.watchlist, schedules: model.schedules) }
         guard let client = jellyfin.client,
               let userID = jellyfin.account?.userID
         else {
@@ -124,7 +100,7 @@ struct MobileHomeView: View {
             async let nextUpItems = client.nextUp(userID: userID)
             let (loadedResume, loadedNextUp) = try await (resumeItems, nextUpItems)
             resume = loadedResume
-            nextUp = loadedNextUp
+            nextUp = jellyfin.withoutHiddenNextUp(loadedNextUp)
             errorMessage = nil
         } catch is CancellationError {
             return
@@ -188,4 +164,9 @@ private struct MobileGetStarted: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 16))
     }
+}
+
+private struct HomeLoadKey: Equatable {
+    let account: JellyfinAccount?
+    let revision: Int
 }

@@ -3,32 +3,82 @@ import SwiftUI
 enum JellyfinRoute: Hashable {
     case series(JellyfinItem)
     case folder(JellyfinItem)
-    case player(JellyfinItem)
+    case details(JellyfinItem)
+    /// A library's full grid, with sorting and filters.
+    case allItems(JellyfinItem, sort: String?)
+    case player(JellyfinItem, fromStart: Bool)
 }
 
 /// The detail pane for a Jellyfin sidebar row: a library grid or the
-/// Continue Watching overview, with series and playback pushed on top.
+/// Continue Watching overview, with details, series and playback pushed on
+/// top.
 struct JellyfinBrowseView: View {
-    let connection: JellyfinConnection
+    let model: AppModel
     let destination: JellyfinDestination
 
     @State private var path: [JellyfinRoute] = []
+    @State private var didAutoplay = false
+    @State private var actions: JellyfinLibraryActions
+
+    init(model: AppModel, destination: JellyfinDestination) {
+        self.model = model
+        self.destination = destination
+        _actions = State(initialValue: JellyfinLibraryActions(
+            connection: model.jellyfin,
+            watchlist: model.watchlistStore,
+            addToWatchlist: { model.addWatchlistItem(jellyfinItem: $0, list: $1) },
+            removeFromWatchlist: model.removeWatchlistItem
+        ))
+    }
+
+    private var connection: JellyfinConnection {
+        model.jellyfin
+    }
 
     var body: some View {
         NavigationStack(path: $path) {
             root
                 .navigationDestination(for: JellyfinRoute.self) { route in
+                    destination(for: route)
+                        // Pushed screens don't reliably inherit the stack's
+                        // environment on macOS, so hand it over directly.
+                        .environment(actions)
+                }
+        }
+        .environment(actions)
+        .jellyfinActionAlerts(actions)
+        .onChange(of: model.jellyfinRefreshCount) { actions.reload() }
+        .refreshShortcut { Task { await model.refreshJellyfin() } }
+        .onAppear {
+            actions.play = { item, fromStart in path.append(.player(item, fromStart: fromStart)) }
+            actions.open = open
+            actions.didDelete = { item in
+                // Leave screens showing the deleted item.
+                path.removeAll { $0.item?.id == item.id }
+            }
+        }
+        .id(destination)
+    }
+
+    @ViewBuilder
+    private func destination(for route: JellyfinRoute) -> some View {
                     switch route {
                     case let .series(series):
                         JellyfinSeriesView(connection: connection, series: series, onPlay: play)
                     case let .folder(folder):
                         JellyfinLibraryView(connection: connection, parent: folder, onOpen: open)
-                    case let .player(item):
-                        JellyfinPlayerView(connection: connection, item: item)
+                    case let .details(item):
+                        JellyfinItemDetailView(connection: connection, item: item)
+                    case let .allItems(library, sort):
+                        JellyfinLibraryView(connection: connection, parent: library, onOpen: open, initialSort: sort)
+                    case let .player(item, fromStart):
+                        JellyfinPlayerView(
+                            connection: connection,
+                            nowPlaying: model.nowPlaying,
+                            item: item,
+                            startFromBeginning: fromStart
+                        )
                     }
-                }
-        }
-        .id(destination)
     }
 
     @ViewBuilder
@@ -42,10 +92,20 @@ struct JellyfinBrowseView: View {
         } else {
             switch destination {
             case .watching:
-                JellyfinWatchingView(connection: connection, onOpen: open)
+                JellyfinWatchingView(model: model, onOpen: open)
             case let .library(id):
                 if let library = connection.library(id: id) {
-                    JellyfinLibraryView(connection: connection, parent: library, onOpen: open)
+                    if library.collectionType == "movies" {
+                        JellyfinMovieShelves(
+                            connection: connection,
+                            library: library,
+                            onOpen: open,
+                            onSeeAll: { sort in path.append(.allItems(library, sort: sort?.storageValue)) },
+                            onOpenWatchlist: { model.select(.watchlist($0)) }
+                        )
+                    } else {
+                        JellyfinLibraryView(connection: connection, parent: library, onOpen: open)
+                    }
                 } else {
                     ContentUnavailableView(
                         "Library Unavailable",
@@ -53,6 +113,18 @@ struct JellyfinBrowseView: View {
                         description: Text("This library is no longer on the server.")
                     )
                 }
+            case let .item(id, title):
+                JellyfinItemDetailView(
+                    connection: connection,
+                    item: JellyfinItem(id: id, name: title, type: "Movie")
+                )
+            case let .resume(item):
+                JellyfinItemDetailView(connection: connection, item: item)
+                    .onAppear {
+                        guard !didAutoplay else { return }
+                        didAutoplay = true
+                        path.append(.player(item, fromStart: false))
+                    }
             }
         }
     }
@@ -61,15 +133,26 @@ struct JellyfinBrowseView: View {
         switch item.kind {
         case .series:
             path.append(.series(item))
-        case .movie, .episode, .video:
-            path.append(.player(item))
+        case .movie, .video:
+            path.append(.details(item))
+        case .episode:
+            path.append(.player(item, fromStart: false))
         case .season, .folder, .other:
             path.append(.folder(item))
         }
     }
 
     private func play(_ item: JellyfinItem) {
-        path.append(.player(item))
+        path.append(.player(item, fromStart: false))
+    }
+}
+
+private extension JellyfinRoute {
+    var item: JellyfinItem? {
+        switch self {
+        case let .series(item), let .folder(item), let .details(item), let .allItems(item, _), let .player(item, _):
+            item
+        }
     }
 }
 
@@ -80,24 +163,78 @@ struct JellyfinLibraryView: View {
     let parent: JellyfinItem
     let onOpen: (JellyfinItem) -> Void
 
+    @Environment(JellyfinLibraryActions.self) private var actions
+
     @State private var items: [JellyfinItem] = []
     @State private var totalCount: Int?
     @State private var isLoading = false
     @State private var errorMessage: String?
+    /// Bumped on every reload so pages from an older sort are dropped.
+    @State private var generation = 0
+    @AppStorage private var storedSort: String
 
     private let columns = [GridItem(.adaptive(minimum: 140, maximum: 190), spacing: 20)]
 
+    /// A shelf's "See All" order, for this visit only.
+    @State private var shelfSort: JellyfinLibrarySort?
+
+    init(
+        connection: JellyfinConnection,
+        parent: JellyfinItem,
+        onOpen: @escaping (JellyfinItem) -> Void,
+        initialSort: String? = nil
+    ) {
+        self.connection = connection
+        self.parent = parent
+        self.onOpen = onOpen
+        _storedSort = AppStorage(wrappedValue: "", Self.sortKey(for: parent))
+        _shelfSort = State(initialValue: initialSort.map(JellyfinLibrarySort.init(storageValue:)))
+    }
+
+    private var defaultTitle: String {
+        parent.collectionType == "movies" ? "All Movies" : parent.displayTitle
+    }
+
+    private var sort: JellyfinLibrarySort {
+        shelfSort ?? JellyfinLibrarySort(storageValue: storedSort)
+    }
+
+    private func setSort(_ newSort: JellyfinLibrarySort) {
+        if shelfSort != nil {
+            shelfSort = newSort
+        } else {
+            storedSort = newSort.storageValue
+        }
+        Task { await reload() }
+    }
+
+    static func sortKey(for library: JellyfinItem) -> String {
+        JellyfinLibrarySort.storageKey(forLibraryID: library.id)
+    }
+
     var body: some View {
         ScrollView {
+            if sort != .default {
+                JellyfinSortSummary(sort: sort) { setSort(.default) }
+                    .frame(maxWidth: 520, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding([.horizontal, .top], 24)
+            }
+
+            JellyfinUnmatchedCard(library: parent, actions: actions)
+                .padding([.horizontal, .top], 24)
+
             LazyVGrid(columns: columns, alignment: .leading, spacing: 24) {
-                ForEach(items) { item in
+                ForEach(items.filter(actions.isVisible)) { item in
+                    let shown = actions.resolved(item)
                     JellyfinPosterCard(
-                        item: item,
-                        imageURL: connection.client?.imageURL(for: item, maxWidth: 400),
+                        item: shown,
+                        imageURL: connection.client?.imageURL(for: shown, maxWidth: 400),
                         aspectRatio: 2 / 3
                     ) {
-                        onOpen(item)
+                        onOpen(shown)
                     }
+                    .contextMenu { JellyfinItemMenu(item: shown, actions: actions) }
                     .onAppear {
                         if item.id == items.last?.id {
                             Task { await loadMore() }
@@ -113,15 +250,43 @@ struct JellyfinLibraryView: View {
         }
         .overlay {
             if !isLoading, errorMessage == nil, totalCount == 0 {
-                ContentUnavailableView("Nothing Here Yet", systemImage: "film.stack")
+                if sort.unwatchedOnly {
+                    ContentUnavailableView(
+                        "All Watched",
+                        systemImage: "checkmark.circle",
+                        description: Text("Turn off Unwatched Only to see everything.")
+                    )
+                } else {
+                    ContentUnavailableView("Nothing Here Yet", systemImage: "film.stack")
+                }
             }
         }
-        .navigationTitle(parent.displayTitle)
+        .navigationTitle(sort.pageTitle(otherwise: defaultTitle))
+        .toolbar {
+            ToolbarItem {
+                JellyfinRefreshMenu(actions: actions)
+            }
+            ToolbarItem {
+                JellyfinSortMenu(sort: sort, onChange: setSort)
+            }
+        }
+        .onChange(of: actions.reloadRequest) {
+            Task { await reload() }
+        }
         .task {
             if items.isEmpty {
                 await loadMore()
             }
         }
+    }
+
+    private func reload() async {
+        generation += 1
+        items = []
+        totalCount = nil
+        errorMessage = nil
+        isLoading = false
+        await loadMore()
     }
 
     private func loadMore() async {
@@ -135,15 +300,20 @@ struct JellyfinLibraryView: View {
         }
 
         isLoading = true
-        defer { isLoading = false }
+        let started = generation
+        defer {
+            if started == generation { isLoading = false }
+        }
 
         do {
             let page = try await client.items(
                 userID: userID,
                 parentID: parent.id,
                 collectionType: parent.collectionType,
-                startIndex: items.count
+                startIndex: items.count,
+                sort: sort
             )
+            guard started == generation else { return }
             let known = Set(items.map(\.id))
             items += page.items.filter { !known.contains($0.id) }
             totalCount = page.items.isEmpty ? items.count : page.totalCount
@@ -151,6 +321,7 @@ struct JellyfinLibraryView: View {
         } catch is CancellationError {
             return
         } catch {
+            guard started == generation else { return }
             connection.handle(error)
             errorMessage = error.localizedDescription
         }
@@ -160,8 +331,14 @@ struct JellyfinLibraryView: View {
 // MARK: - Continue Watching and Next Up
 
 struct JellyfinWatchingView: View {
-    let connection: JellyfinConnection
+    let model: AppModel
     let onOpen: (JellyfinItem) -> Void
+
+    private var connection: JellyfinConnection {
+        model.jellyfin
+    }
+
+    @Environment(JellyfinLibraryActions.self) private var actions
 
     @State private var resume: [JellyfinItem] = []
     @State private var nextUp: [JellyfinItem] = []
@@ -173,9 +350,15 @@ struct JellyfinWatchingView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 28) {
-                shelf("Continue Watching", items: resume)
-                shelf("Next Up", items: nextUp)
+                shelf("Continue Watching", items: resume.filter(actions.isVisible).map(actions.resolved).filter {
+                    $0.progress != nil && !$0.isPlayed
+                })
+                shelf("Next Up", items: nextUp.filter(actions.isVisible))
+                SavedPagesShelf(model: model)
             }
+            // Fill the width even when empty, so the empty message isn't
+            // squeezed into the width of the padding.
+            .frame(maxWidth: .infinity, alignment: .leading)
             .padding(24)
 
             JellyfinLoadingFooter(isLoading: !hasLoaded, errorMessage: errorMessage) {
@@ -183,7 +366,8 @@ struct JellyfinWatchingView: View {
             }
         }
         .overlay {
-            if hasLoaded, errorMessage == nil, resume.isEmpty, nextUp.isEmpty {
+            if hasLoaded, errorMessage == nil, resume.isEmpty, nextUp.isEmpty,
+               model.continueWatchingStore.sortedItems.isEmpty {
                 ContentUnavailableView(
                     "Nothing in Progress",
                     systemImage: "play.circle",
@@ -192,8 +376,9 @@ struct JellyfinWatchingView: View {
             }
         }
         .navigationTitle(connection.account?.serverName ?? "Jellyfin")
-        // Reload when returning from the player so progress is current.
-        .task { await load() }
+        // Reload when returning from the player so progress is current, and
+        // after changes from a context menu.
+        .task(id: actions.revision) { await load() }
     }
 
     @ViewBuilder
@@ -212,6 +397,7 @@ struct JellyfinWatchingView: View {
                         ) {
                             onOpen(item)
                         }
+                        .contextMenu { JellyfinItemMenu(item: item, actions: actions) }
                     }
                 }
             }
@@ -228,7 +414,7 @@ struct JellyfinWatchingView: View {
             async let nextUpItems = client.nextUp(userID: userID)
             let (loadedResume, loadedNextUp) = try await (resumeItems, nextUpItems)
             resume = loadedResume
-            nextUp = loadedNextUp
+            nextUp = connection.withoutHiddenNextUp(loadedNextUp)
             errorMessage = nil
         } catch is CancellationError {
             return

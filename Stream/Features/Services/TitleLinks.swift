@@ -10,6 +10,9 @@ nonisolated struct TitleLinks: Codable, Equatable, Sendable {
     var appleTV: URL?
     /// For shows: each season's episodes with their own links.
     var seasons: [TitleSeason] = []
+    /// When it leaves each service, keyed by `StreamingService.id`, for
+    /// those that have announced it.
+    var leaving: [String: Date]?
 
     static let empty = TitleLinks()
 
@@ -22,6 +25,7 @@ nonisolated struct TitleLinks: Codable, Equatable, Sendable {
         var merged = self
         merged.serviceLinks.merge(other.serviceLinks) { mine, _ in mine }
         merged.appleTV = appleTV ?? other.appleTV
+        merged.leaving = leaving ?? other.leaving
         if merged.seasons.isEmpty {
             merged.seasons = other.seasons
         }
@@ -289,5 +293,26 @@ nonisolated struct WikidataClient: Sendable {
         }
 
         return try WikidataTitleLinks.links(fromSPARQLResults: data, media: media, region: region)
+    }
+
+    /// The title's IMDb ID ("tt0209144"), found by its TMDB ID.
+    func imdbID(for media: TMDBMediaResult) async throws -> String? {
+        let property = WikidataTitleLinks.tmdbProperty(for: media.mediaType)
+        let query = "SELECT ?imdb WHERE { ?item wdt:\(property) \"\(media.id)\" . ?item wdt:P345 ?imdb } LIMIT 1"
+        var components = URLComponents(url: Self.endpoint, resolvingAgainstBaseURL: false)!
+        components.queryItems = [URLQueryItem(name: "query", value: query), URLQueryItem(name: "format", value: "json")]
+
+        var request = URLRequest(url: components.url!)
+        request.timeoutInterval = 10
+        request.setValue("application/sparql-results+json", forHTTPHeaderField: "Accept")
+        request.setValue(Self.userAgent, forHTTPHeaderField: "User-Agent")
+
+        let (data, _) = try await session.data(for: request)
+        struct Results: Decodable {
+            struct Body: Decodable { let bindings: [[String: [String: String]]] }
+            let results: Body
+        }
+        let id = try JSONDecoder().decode(Results.self, from: data).results.bindings.first?["imdb"]?["value"]
+        return id?.hasPrefix("tt") == true ? id : nil
     }
 }

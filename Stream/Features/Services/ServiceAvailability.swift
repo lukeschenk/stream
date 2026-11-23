@@ -58,25 +58,43 @@ final class ServiceAvailabilityModel {
     /// The Stream API allows a short burst, then about five requests a second.
     @ObservationIgnored
     private let spacing: Duration
+    /// Answers saved between launches, so services show straight away and
+    /// are checked again at most once a day.
+    @ObservationIgnored
+    private let cache: ExpiringCache<[TMDBProvider]>?
 
-    init(client: TMDBClient, spacing: Duration = .milliseconds(250)) {
+    init(client: TMDBClient, spacing: Duration = .milliseconds(250), cache: ExpiringCache<[TMDBProvider]>? = nil) {
         self.client = client
         self.spacing = spacing
+        self.cache = cache
+    }
+
+    /// The cache the apps use.
+    static func savedCache() -> ExpiringCache<[TMDBProvider]> {
+        ExpiringCache(fileName: "service-availability.json")
     }
 
     static func key(for media: TMDBMediaResult, region: String) -> String {
         "\(region.uppercased())/\(media.mediaType.rawValue)/\(media.id)"
     }
 
-    /// Streaming providers for the title, or `nil` while unknown.
+    /// Streaming providers for the title, or `nil` while unknown. A saved
+    /// answer stands in while a fresh one is fetched.
     func streamingProviders(for media: TMDBMediaResult, region: String) -> [TMDBProvider]? {
-        providers[Self.key(for: media, region: region)]
+        let key = Self.key(for: media, region: region)
+        return providers[key] ?? cache?.fallback(for: key)
     }
 
     func prefetch(_ results: [TMDBMediaResult], region: String) {
         for media in results {
             let key = Self.key(for: media, region: region)
-            guard providers[key] == nil, queued.insert(key).inserted else { continue }
+            guard providers[key] == nil else { continue }
+            if let saved = cache?.value(for: key) {
+                // Still current: no need to ask again.
+                providers[key] = saved
+                continue
+            }
+            guard queued.insert(key).inserted else { continue }
             queue.append(Lookup(key: key, media: media, region: region))
         }
 
@@ -105,7 +123,9 @@ final class ServiceAvailabilityModel {
 
             do {
                 let availability = try await lookUp(entry.media, region: entry.region)
-                providers[entry.key] = MyServices.streamingProviders(in: availability)
+                let found = MyServices.streamingProviders(in: availability)
+                providers[entry.key] = found
+                cache?.store(found, for: entry.key, lifetime: .oneDay)
             } catch is CancellationError {
                 queued.remove(entry.key)
                 break

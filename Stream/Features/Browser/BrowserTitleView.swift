@@ -11,17 +11,6 @@ struct BrowserTitleView: View {
                 .fontWeight(.semibold)
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .layoutPriority(0)
-
-            Text("·")
-                .foregroundStyle(.tertiary)
-                .accessibilityHidden(true)
-
-            Text(url?.host() ?? "Unknown origin")
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .layoutPriority(1)
         }
         .font(.headline)
         .foregroundStyle(

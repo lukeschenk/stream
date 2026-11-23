@@ -17,9 +17,9 @@ struct EpisodePickUpView: View {
 
             if let progress = model.progress(for: media) {
                 pickUp(progress)
-            } else if let first = links.episodes.first(where: model.canOpen) {
+            } else if let first = links.episodes.first(where: { model.canOpen($0, links: links) }) {
                 Button("Start with \(first.label)") {
-                    model.openEpisode(first, of: media)
+                    model.openEpisode(first, of: media, links: links)
                 }
                 .buttonStyle(.borderedProminent)
             }
@@ -29,16 +29,16 @@ struct EpisodePickUpView: View {
                     Menu(season.title) {
                         ForEach(season.episodes) { episode in
                             Button("\(episode.number). \(episode.title)") {
-                                model.openEpisode(episode, of: media)
+                                model.openEpisode(episode, of: media, links: links)
                             }
-                            .disabled(!model.canOpen(episode))
+                            .disabled(!model.canOpen(episode, links: links))
                         }
                     }
                 }
             }
             .fixedSize()
 
-            if !links.episodes.contains(where: model.canOpen) {
+            if !links.episodes.contains(where: { model.canOpen($0, links: links) }) {
                 Text("None of the services in your sidebar have this show’s episodes.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -62,16 +62,16 @@ struct EpisodePickUpView: View {
         HStack {
             if let next {
                 Button("Next: \(next.label) · \(next.title)") {
-                    model.openEpisode(next, of: media)
+                    model.openEpisode(next, of: media, links: links)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(!model.canOpen(next))
+                .disabled(!model.canOpen(next, links: links))
             }
             if let current {
                 Button("Resume \(current.label)") {
-                    model.openEpisode(current, of: media)
+                    model.openEpisode(current, of: media, links: links)
                 }
-                .disabled(!model.canOpen(current))
+                .disabled(!model.canOpen(current, links: links))
             }
         }
     }

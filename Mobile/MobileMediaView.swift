@@ -13,6 +13,7 @@ struct MobileMediaView: View {
     @State private var libraryItem: JellyfinItem?
     @State private var errorMessage: String?
     @State private var unopenedService: StreamingService?
+    @State private var showsOtherWays = false
 
     private var region: String {
         model.search.selectedRegion
@@ -23,6 +24,14 @@ struct MobileMediaView: View {
     }
 
     var body: some View {
+        if let rating = model.ratings.ratings(for: media)?.ageRating, !model.ageLimit.allows(rating) {
+            AgeLimitedView(title: media.title, rating: rating)
+        } else {
+            page
+        }
+    }
+
+    private var page: some View {
         List {
             header
                 .listRowBackground(Color.clear)
@@ -51,7 +60,10 @@ struct MobileMediaView: View {
             }
         }
         .navigationTitle(media.title)
-        .task { await loadAvailability() }
+        .task {
+            model.searchHistory.record(viewed: media)
+            await loadAvailability()
+        }
         .task {
             // The schedule says whether a new episode has come out since the
             // links were saved.
@@ -90,6 +102,8 @@ struct MobileMediaView: View {
                 Text([media.mediaType == .movie ? "Movie" : "TV Show", media.year].compactMap { $0 }
                     .joined(separator: " · "))
                     .foregroundStyle(.secondary)
+                RatingBadges(ratings: model.ratings.ratings(for: media))
+                    .task(id: media.id) { await model.ratings.load(for: media) }
                 if !media.overview.isEmpty {
                     Text(media.overview)
                         .font(.callout)
@@ -99,9 +113,50 @@ struct MobileMediaView: View {
         }
     }
 
+    /// Your services that stream this, with their logos, best first.
+    private var myStreaming: [(provider: TMDBProvider, service: StreamingService)] {
+        var seen = Set<String>()
+        return MyServices.streamingProviders(in: availability).compactMap { provider in
+            guard isMine(provider),
+                  let service = StreamingServiceCatalog.service(forProviderName: provider.name),
+                  seen.insert(service.name).inserted
+            else { return nil }
+            return (provider, service)
+        }
+    }
+
+    private func isMine(_ provider: TMDBProvider) -> Bool {
+        !MyServices.sites(streaming: [provider], from: model.services.sites).isEmpty
+    }
+
     @ViewBuilder
     private var actions: some View {
         Section {
+            // Your services come first: that's where you'd watch it.
+            ForEach(myStreaming, id: \.service.name) { offer in
+                Button {
+                    open(offer.service)
+                } label: {
+                    HStack(spacing: 14) {
+                        providerLogo(offer.provider)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Watch on \(offer.service.name)")
+                                .font(.headline)
+                            Text(links?.url(for: offer.service) != nil ? "Opens to this title" : "Opens the app")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "play.fill")
+                    }
+                }
+            }
+
+            if hasLoadedAvailability, errorMessage == nil, myStreaming.isEmpty, libraryItem == nil {
+                Text("Not on your services in \(regionName).")
+                    .foregroundStyle(.secondary)
+            }
+
             if let libraryItem {
                 if libraryItem.kind == .series {
                     NavigationLink(value: MobileRoute.jellyfinSeries(libraryItem)) {
@@ -127,48 +182,82 @@ struct MobileMediaView: View {
                 }
             }
 
-            let isSaved = model.watchlistItem(for: media) != nil
-            Button {
-                model.toggleWatchlist(media)
-            } label: {
-                Label(
-                    isSaved ? "Remove from Watchlist" : "Add to Watchlist",
-                    systemImage: isSaved ? "bookmark.fill" : "bookmark"
-                )
+            let lists = model.watchlist.lists
+            WatchlistPicker(
+                lists: lists,
+                selected: model.watchlist.lists(containing: media)
+            ) { list in
+                model.toggleWatchlist(media, list: list)
+            } label: { isSaved in
+                if lists.count > 1 {
+                    Label(isSaved ? "On Your Watchlists" : "Add to a Watchlist",
+                          systemImage: isSaved ? "bookmark.fill" : "bookmark")
+                } else {
+                    Label(
+                        isSaved ? "Remove from Watchlist" : "Add to Watchlist",
+                        systemImage: isSaved ? "bookmark.fill" : "bookmark"
+                    )
+                }
             }
+        }
+    }
+
+    /// Services you don't have, and renting or buying, folded away.
+    @ViewBuilder
+    private var providerSections: some View {
+        let mine = Set(myStreaming.map(\.provider.id))
+        let otherStreaming = MyServices.streamingProviders(in: availability).filter { !mine.contains($0.id) }
+        let paid = uniqueByID((availability?[.rent] ?? []) + (availability?[.buy] ?? []))
+
+        if !otherStreaming.isEmpty || !paid.isEmpty {
+            let count = Set((otherStreaming + paid).map(\.id)).count
+            #if os(tvOS)
+                // No disclosure groups on Apple TV: a button shows the rest.
+                Section {
+                    Button(showsOtherWays ? "Hide Other Ways to Watch" : "Other Ways to Watch (\(count))") {
+                        showsOtherWays.toggle()
+                    }
+                }
+                if showsOtherWays {
+                    otherWays(streaming: otherStreaming, paid: paid)
+                }
+            #else
+                Section {
+                    DisclosureGroup("Other Ways to Watch (\(count))", isExpanded: $showsOtherWays) {
+                        otherWays(streaming: otherStreaming, paid: paid)
+                    }
+                }
+            #endif
         }
     }
 
     @ViewBuilder
-    private var providerSections: some View {
-        let included = MyServices.streamingProviders(in: availability)
-        let paid = (availability?[.rent] ?? []) + (availability?[.buy] ?? [])
-
-        if included.isEmpty, paid.isEmpty {
-            Text("Not streaming anywhere in \(regionName) right now.")
-                .foregroundStyle(.secondary)
-        }
-
-        if !included.isEmpty {
-            Section("Streaming") {
-                ForEach(included) { provider in
-                    providerRow(provider)
-                }
+    private func otherWays(streaming: [TMDBProvider], paid: [TMDBProvider]) -> some View {
+        if !streaming.isEmpty {
+            Text("Streaming").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+            ForEach(streaming) { provider in
+                providerRow(provider)
             }
         }
-
         if !paid.isEmpty {
-            Section("Rent or Buy") {
-                ForEach(uniqueByID(paid)) { provider in
-                    providerRow(provider)
-                }
+            Text("Rent or Buy").font(.footnote.weight(.semibold)).foregroundStyle(.secondary)
+            ForEach(paid) { provider in
+                providerRow(provider)
             }
         }
     }
 
+    private func providerLogo(_ provider: TMDBProvider) -> some View {
+        AsyncImage(url: model.search.imageConfiguration?.logoURL(path: provider.logoPath)) { phase in
+            phase.image?.resizable().scaledToFit()
+        }
+        .frame(width: 44, height: 44)
+        .clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
     private func providerRow(_ provider: TMDBProvider) -> some View {
         let service = StreamingServiceCatalog.service(forProviderName: provider.name)
-        let isMine = !MyServices.sites(streaming: [provider], from: model.services.sites).isEmpty
+        let isMine = isMine(provider)
 
         return Button {
             if let service {
@@ -176,11 +265,7 @@ struct MobileMediaView: View {
             }
         } label: {
             HStack(spacing: 14) {
-                AsyncImage(url: model.search.imageConfiguration?.logoURL(path: provider.logoPath)) { phase in
-                    phase.image?.resizable().scaledToFit()
-                }
-                .frame(width: 44, height: 44)
-                .clipShape(RoundedRectangle(cornerRadius: 10))
+                providerLogo(provider)
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(provider.name)
@@ -235,7 +320,11 @@ struct MobileMediaView: View {
     }
 
     private func openEpisode(_ episode: TitleEpisode) {
-        guard let service = episode.service(preferring: model.myServices) else { return }
+        // No link to this episode yet (often a season still airing): open
+        // the show on your service instead.
+        guard let service = episode.service(preferring: model.myServices)
+            ?? model.myServices.first(where: { links?.url(for: $0) != nil })
+        else { return }
 
         model.recordEpisode(episode, of: media)
         let urls = ServiceLauncher.candidates(
@@ -266,6 +355,10 @@ struct MobileMediaView: View {
         do {
             availability = try await model.tmdbClient.watchProviders(for: media, region: region)
             errorMessage = nil
+            // Nothing on your services: start with the other ways to watch open.
+            if myStreaming.isEmpty {
+                showsOtherWays = true
+            }
         } catch is CancellationError {
             return
         } catch {

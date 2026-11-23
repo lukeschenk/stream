@@ -258,6 +258,38 @@ struct QuickConnectTests {
         }
     }
 
+    @Test func `a localhost server is shared by its network address`() async throws {
+        let (connection, _) = connection([
+            "/System/Info/Public": (200, #"{"ServerName":"Mac","Id":"abc","LocalAddress":"http://192.168.1.20:8096"}"#),
+            "/Users/AuthenticateByName": (200, JellyfinFixtures.authentication),
+            "/UserViews": (200, JellyfinFixtures.views)
+        ])
+
+        try await connection.signIn(serverAddress: "localhost:8096", username: "luke", password: "pw")
+
+        #expect(connection.account?.serverURL.absoluteString == "http://localhost:8096")
+        #expect(connection.currentSuggestion?.serverAddress == "http://192.168.1.20:8096")
+    }
+
+    @Test func `a network server is shared as typed`() async throws {
+        let (connection, _) = connection([
+            "/System/Info/Public": (200, #"{"ServerName":"NAS","Id":"abc","LocalAddress":"http://10.0.0.5:8096"}"#),
+            "/Users/AuthenticateByName": (200, JellyfinFixtures.authentication),
+            "/UserViews": (200, JellyfinFixtures.views)
+        ])
+
+        try await connection.signIn(serverAddress: "nas.local:8096", username: "luke", password: "pw")
+
+        #expect(connection.currentSuggestion?.serverAddress == "http://nas.local:8096")
+    }
+
+    @Test func `loopback addresses are recognized`() {
+        for address in ["http://localhost:8096", "http://127.0.0.1:8096", "http://[::1]:8096"] {
+            #expect(JellyfinClient.isLoopback(URL(string: address)!))
+        }
+        #expect(!JellyfinClient.isLoopback(URL(string: "http://192.168.1.20:8096")!))
+    }
+
     @Test func `a shared server fills in sign-in without signing in`() {
         let (connection, _) = connection([:])
         let suggestion = JellyfinServerSuggestion(

@@ -3,23 +3,31 @@ import SwiftUI
 struct SettingsView: View {
     @Bindable var model: AppModel
 
+    /// Lets other views open Settings on a given tab.
+    static let tabKey = "settingsTab"
+    @AppStorage(SettingsView.tabKey) private var tab = "general"
+
     var body: some View {
-        TabView {
-            GeneralSettingsView()
-                .frame(width: 560, height: 240)
+        TabView(selection: $tab) {
+            GeneralSettingsView(model: model)
+                .frame(width: 560, height: 340)
                 .tabItem { Label("General", systemImage: "gearshape") }
+                .tag("general")
 
             JellyfinSettingsView(connection: model.jellyfin, profile: model.profile)
                 .frame(width: 560, height: 360)
                 .tabItem { Label("Jellyfin", systemImage: "server.rack") }
+                .tag("jellyfin")
 
             TraktSettingsView(connection: model.trakt, watchlist: model.watchlistStore)
                 .frame(width: 560, height: 320)
                 .tabItem { Label("Trakt", systemImage: "checkmark.circle") }
+                .tag("trakt")
 
             ICloudSettingsView(model: model)
                 .frame(width: 560, height: 240)
                 .tabItem { Label("iCloud", systemImage: "icloud") }
+                .tag("icloud")
         }
         .onAppear {
             model.settingsOpened()
@@ -28,11 +36,22 @@ struct SettingsView: View {
 }
 
 private struct GeneralSettingsView: View {
+    @Bindable var model: AppModel
     @AppStorage(AnalyticsPreference.enabledKey)
     private var analyticsEnabled = true
 
     var body: some View {
         Form {
+            Section {
+                AgeRatingLimitPicker(limit: $model.ageLimit)
+            } header: {
+                Text("\(model.profile.displayName) Profile Age Limit")
+            } footer: {
+                Text("Titles rated above this are hidden from search and your Jellyfin library.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+
             Toggle(
                 "Send Anonymous Usage Analytics",
                 isOn: $analyticsEnabled

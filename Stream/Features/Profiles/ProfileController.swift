@@ -25,6 +25,9 @@ final class ProfileController {
         guard profile != current else { return }
 
         current = profile
+        #if os(macOS)
+            model.nowPlaying.stop()
+        #endif
         model = AppModel(profile: profile)
         userDefaults.set(profile.rawValue, forKey: AppProfile.activeProfileKey)
     }

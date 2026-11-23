@@ -4,7 +4,8 @@ import SwiftUI
 struct MobileRootView: View {
     let profiles: MobileProfileController
 
-    @State private var playing: JellyfinItem?
+    @State private var playing: MobilePlayRequest?
+    @State private var showsSettings = false
     @Environment(\.scenePhase) private var scenePhase
 
     private var model: MobileModel {
@@ -17,6 +18,17 @@ struct MobileRootView: View {
                 NavigationStack {
                     MobileHomeView(model: model)
                         .mobileDestinations(model: model)
+                    #if os(iOS)
+                        .toolbar {
+                            ToolbarItem(placement: .primaryAction) {
+                                Button {
+                                    showsSettings = true
+                                } label: {
+                                    Label("Settings", systemImage: "gearshape")
+                                }
+                            }
+                        }
+                    #endif
                 }
             }
 
@@ -31,16 +43,20 @@ struct MobileRootView: View {
 
             Tab("Watchlist", systemImage: "bookmark") {
                 NavigationStack {
-                    MobileWatchlistView(model: model)
+                    MobileWatchlistsView(model: model)
                         .mobileDestinations(model: model)
                 }
             }
 
-            Tab("Settings", systemImage: "gearshape") {
-                NavigationStack {
-                    MobileSettingsView(profiles: profiles)
+            #if os(tvOS)
+                // A remote can't easily reach a corner button, so Apple TV
+                // keeps Settings as a tab.
+                Tab("Settings", systemImage: "gearshape") {
+                    NavigationStack {
+                        MobileSettingsView(profiles: profiles)
+                    }
                 }
-            }
+            #endif
 
             Tab(role: .search) {
                 NavigationStack {
@@ -52,36 +68,89 @@ struct MobileRootView: View {
         // A fresh view tree per profile.
         .id(profiles.current)
         .environment(\.playJellyfinItem) { item in
-            playing = item
+            playing = MobilePlayRequest(item: item, fromStart: false)
         }
-        .fullScreenCover(item: $playing) { item in
-            MobilePlayerView(connection: model.jellyfin, item: item)
+        .fullScreenCover(item: $playing) { request in
+            MobilePlayerView(connection: model.jellyfin, item: request.item, startFromBeginning: request.fromStart)
+        }
+        .jellyfinActionAlerts(model.libraryActions)
+        #if os(iOS)
+        .sheet(isPresented: $showsSettings) {
+            NavigationStack {
+                MobileSettingsView(profiles: profiles)
+                    .toolbar {
+                        ToolbarItem(placement: .confirmationAction) {
+                            Button("Done") { showsSettings = false }
+                        }
+                    }
+            }
+        }
+        #endif
+        .onAppear(perform: connectActions)
+        .onChange(of: profiles.current) { connectActions() }
+        // Refresh lists after watching, since progress changed.
+        .onChange(of: playing == nil) { _, closed in
+            if closed { model.libraryActions.reload() }
         }
         // Pick up services and the Jellyfin server set on other devices.
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
+                Task { await model.refreshLibrary() }
                 Task { await model.settingsSync?.refresh() }
+                Task {
+                    await StreamNotifier.shared.checkFollowedShows(in: model.watchlist, schedules: model.schedules)
+                }
+                #if os(iOS)
+                    Task {
+                        if let client = model.jellyfin.client, let userID = model.jellyfin.account?.userID {
+                            await MobileDownloads.shared.syncOfflineProgress(client: client, userID: userID)
+                        }
+                    }
+                #endif
                 Task { await model.trakt.syncHistory(into: model.watchlist) }
             }
         }
     }
 }
 
+private extension MobileRootView {
+    func connectActions() {
+        model.libraryActions.play = { item, fromStart in
+            playing = MobilePlayRequest(item: item, fromStart: fromStart)
+        }
+    }
+}
+
+struct MobilePlayRequest: Identifiable {
+    let item: JellyfinItem
+    let fromStart: Bool
+
+    var id: String { item.id }
+}
+
 struct MobilePlayerView: View {
     let connection: JellyfinConnection
     let item: JellyfinItem
+    var startFromBeginning = false
 
     @Environment(\.dismiss) private var dismiss
     @State private var playback: JellyfinPlayback?
     @State private var errorMessage: String?
+    /// Close and subtitles show with the player's own controls: on a tap,
+    /// hiding again after a few seconds.
+    @State private var showsOverlay = true
+    @State private var overlayTap = 0
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
 
             if let playback {
-                PlayerViewController(playback: playback)
-                    .ignoresSafeArea()
+                PlayerViewController(playback: playback) {
+                    showsOverlay.toggle()
+                    overlayTap += 1
+                }
+                .ignoresSafeArea()
             } else if let errorMessage {
                 VStack(spacing: 20) {
                     ContentUnavailableView(
@@ -98,27 +167,38 @@ struct MobilePlayerView: View {
             }
         }
         #if os(iOS)
-        .overlay(alignment: .topLeading) {
-            Button {
-                dismiss()
-            } label: {
-                Image(systemName: "xmark")
-                    .font(.headline)
-                    .padding(12)
-                    .background(.ultraThinMaterial, in: Circle())
+        // The player keeps its own buttons in the top corners, so these sit
+        // in the middle, where nothing else is.
+        .overlay(alignment: .top) {
+            if showsOverlay || playback == nil {
+                HStack(spacing: 4) {
+                    Button {
+                        dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .frame(width: 36, height: 36)
+                    }
+                    .accessibilityLabel("Close")
+
+                    if let playback, !playback.subtitles.isEmpty {
+                        JellyfinSubtitleMenu(playback: playback)
+                            .labelStyle(.iconOnly)
+                            .frame(width: 36, height: 36)
+                    }
+                }
+                .font(.headline)
+                .foregroundStyle(.white)
+                .padding(.horizontal, 6)
+                .background(.ultraThinMaterial, in: Capsule())
+                .padding(.top, 8)
+                .transition(.opacity)
             }
-            .accessibilityLabel("Close")
-            .padding()
         }
-        .overlay(alignment: .topTrailing) {
-            if let playback, !playback.subtitles.isEmpty {
-                JellyfinSubtitleMenu(playback: playback)
-                    .labelStyle(.iconOnly)
-                    .font(.headline)
-                    .padding(12)
-                    .background(.ultraThinMaterial, in: Circle())
-                    .padding()
-            }
+        .animation(.easeInOut(duration: 0.2), value: showsOverlay)
+        .task(id: overlayTap) {
+            guard showsOverlay else { return }
+            try? await Task.sleep(for: .seconds(4))
+            if !Task.isCancelled { showsOverlay = false }
         }
         #endif
         // Cancelled when the player closes, which stops playback and tells
@@ -134,7 +214,31 @@ struct MobilePlayerView: View {
             return
         }
 
-        let playback = JellyfinPlayback(client: client, item: item, userID: userID)
+        #if os(iOS)
+            let localURL = MobileDownloads.shared.localURL(for: item)
+        #else
+            let localURL: URL? = nil
+        #endif
+        let playback = JellyfinPlayback(
+            client: client,
+            item: item,
+            userID: userID,
+            startFromBeginning: startFromBeginning,
+            localURL: localURL
+        )
+        #if os(iOS)
+            if localURL != nil {
+                let id = item.id
+                playback.offlineStartPosition = MobileDownloads.shared.startPosition(for: item)
+                playback.onOfflineProgress = { seconds, duration, reached in
+                    Task { @MainActor in
+                        MobileDownloads.shared.saveProgress(
+                            for: id, seconds: seconds, duration: duration, reachedServer: reached
+                        )
+                    }
+                }
+            }
+        #endif
 
         do {
             try await playback.prepare()
@@ -153,22 +257,53 @@ struct MobilePlayerView: View {
 
 private struct PlayerViewController: UIViewControllerRepresentable {
     let playback: JellyfinPlayback
+    /// Called on taps that show or hide the player's controls.
+    var onTap: () -> Void = {}
 
     private var player: AVPlayer {
         playback.player
     }
 
-    func makeUIViewController(context _: Context) -> AVPlayerViewController {
+    func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
         controller.player = player
         #if os(iOS)
             controller.allowsPictureInPicturePlayback = true
             controller.canStartPictureInPictureAutomaticallyFromInline = true
+            // Watch taps without taking them from the player.
+            let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.tapped))
+            tap.cancelsTouchesInView = false
+            tap.delegate = context.coordinator
+            controller.view.addGestureRecognizer(tap)
         #endif
         return controller
     }
 
-    func updateUIViewController(_ controller: AVPlayerViewController, context _: Context) {
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onTap: onTap)
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var onTap: () -> Void
+
+        init(onTap: @escaping () -> Void) {
+            self.onTap = onTap
+        }
+
+        @objc func tapped() {
+            onTap()
+        }
+
+        func gestureRecognizer(
+            _: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith _: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+    }
+
+    func updateUIViewController(_ controller: AVPlayerViewController, context: Context) {
+        context.coordinator.onTap = onTap
         if controller.player !== player {
             controller.player = player
         }

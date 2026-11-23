@@ -102,7 +102,10 @@ struct MobileEpisodesView: View {
                 } label: {
                     row(for: episode)
                 }
-                .disabled(episode.service(preferring: model.myServices) == nil)
+                .disabled(
+                    episode.service(preferring: model.myServices) == nil
+                        && !model.myServices.contains(where: { links.url(for: $0) != nil })
+                )
             }
         }
         .navigationTitle(media.title)
@@ -117,6 +120,7 @@ struct MobileEpisodesView: View {
         let progress = model.progress(for: media)
         let isLastOpened = progress?.season == episode.season && progress?.episode == episode.number
         let service = episode.service(preferring: model.myServices)
+            ?? model.myServices.first(where: { links.url(for: $0) != nil })
 
         return HStack(alignment: .top, spacing: 12) {
             Text("\(episode.number)")

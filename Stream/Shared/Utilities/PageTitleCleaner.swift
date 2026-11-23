@@ -30,7 +30,8 @@ enum PageTitleCleaner {
     ) -> String {
         let suffix = separator + providerName
 
-        guard title.localizedCaseInsensitiveContains(suffix) else {
+        // Only an exact ending: the name elsewhere in the title stays.
+        guard title.lowercased().hasSuffix(suffix.lowercased()) else {
             return title
         }
 

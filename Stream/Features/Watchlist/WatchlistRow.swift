@@ -11,7 +11,8 @@ struct WatchlistRow: View {
                     .lineLimit(1)
 
                 if needsReview {
-                    Text("Needs identification").font(.caption).foregroundStyle(.secondary)
+                    Text("Pick a match").font(.caption).foregroundStyle(.secondary)
+                        .help("Stream couldn’t tell which title this is. Right-click and choose Identify…")
                 }
                 if let year = item.year {
                     Text(year.formatted(.number.grouping(.never)))

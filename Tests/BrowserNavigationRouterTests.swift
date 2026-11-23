@@ -59,6 +59,21 @@ struct BrowserNavigationRouterTests {
         )
     }
 
+    @Test func `plain HTTP links on a page open over HTTPS`() throws {
+        let router = BrowserNavigationRouter()
+        let accepted = try router.openInCurrentPage(
+            URLRequest(url: #require(URL(string: "http://perks.disneyplus.com:80/en_us/welcome?x=1")))
+        )
+
+        #expect(accepted)
+        #expect(router.blockedNavigationMessage == nil)
+        guard case let .load(request, _) = router.request?.action else {
+            Issue.record("Expected a load")
+            return
+        }
+        #expect(request.url?.absoluteString == "https://perks.disneyplus.com/en_us/welcome?x=1")
+    }
+
     @Test func `router preserves but blocks insecure legacy destinations`() throws {
         let router = BrowserNavigationRouter()
         let accepted = try router.openDestination(
@@ -109,5 +124,53 @@ struct BrowserNavigationRouterTests {
                 maximumBytes: 4
             )
         }
+    }
+}
+
+@Suite("Service title pages")
+struct ServiceTitlePageTests {
+    @Test func `movie and show pages are recognized`() {
+        for address in [
+            "https://www.netflix.com/title/80057281",
+            "https://www.netflix.com/browse?jbv=80994082",
+            "https://www.disneyplus.com/browse/entity-7d2c5b4e-1f0a",
+            "https://www.primevideo.com/detail/0ABC123/",
+            "https://tv.apple.com/ca/show/severance/umc.cmc.1srk2goyh2q2zdxcx605w8vtx",
+            "https://www.crave.ca/en/series/the-last-of-us-12345"
+        ] {
+            #expect(ServiceTitlePage.isTitlePage(URL(string: address)), "\(address)")
+        }
+    }
+
+    @Test func `home, search and account pages are not`() {
+        for address in [
+            "https://www.netflix.com/browse",
+            "https://www.netflix.com/search?q=dune",
+            "https://www.disneyplus.com/en-ca/home",
+            "https://www.primevideo.com/",
+            "https://tv.apple.com/ca",
+            "https://example.com/account/settings"
+        ] {
+            #expect(!ServiceTitlePage.isTitlePage(URL(string: address)), "\(address)")
+        }
+    }
+
+    @Test func `page titles are cleaned down to the title`() {
+        let cleaned = ServiceTitlePage.cleanTitle("Watch Stranger Things | Netflix", siteName: "Netflix")
+        #expect(cleaned == "Stranger Things")
+        let prime = ServiceTitlePage.cleanTitle("Prime Video: Fringe, Season 2", siteName: "Prime Video")
+        #expect(prime == "Fringe, Season 2")
+        let appleTV = ServiceTitlePage.cleanTitle(
+            "Watch The Hunt – Brothers (Season 1, Episode 2) - Apple TV (CA)", siteName: "Apple TV"
+        )
+        #expect(appleTV == "The Hunt – Brothers · S1 E2")
+        let nonBreaking = ServiceTitlePage.cleanTitle(
+            "Watch\u{00A0}The Hunt\u{00A0}– Brothers (Season\u{00A0}1, Episode\u{00A0}2)"
+                + "\u{00A0}\u{2010} Apple\u{00A0}TV (CA)",
+            siteName: "Apple TV"
+        )
+        #expect(nonBreaking == "The Hunt – Brothers · S1 E2")
+        let marked = ServiceTitlePage.cleanTitle("\u{200E}Watch The Hunt – Brothers - Apple TV", siteName: "Apple TV")
+        #expect(marked == "The Hunt – Brothers")
     }
 }

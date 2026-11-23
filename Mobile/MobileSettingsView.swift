@@ -21,6 +21,15 @@ struct MobileSettingsView: View {
             }
 
             Section {
+                AgeRatingLimitPicker(limit: ageLimitBinding)
+            } header: {
+                Text("Age Limit")
+            } footer: {
+                Text("Titles rated above this are hidden from search and your Jellyfin library in the "
+                    + "\(model.profile.displayName) profile.")
+            }
+
+            Section {
                 NavigationLink {
                     MobileServicesView(model: model)
                 } label: {
@@ -67,6 +76,13 @@ struct MobileSettingsView: View {
             }
         }
         .navigationTitle("Settings")
+    }
+
+    private var ageLimitBinding: Binding<AgeRatingLimit> {
+        Binding(
+            get: { model.ageLimit },
+            set: { model.ageLimit = $0 }
+        )
     }
 
     private var profileBinding: Binding<AppProfile> {

@@ -7,6 +7,9 @@ nonisolated struct JellyfinAccount: Codable, Hashable, Sendable {
     var serverName: String?
     var userID: String
     var userName: String
+    /// The server's network address, shared with other devices when
+    /// `serverURL` only works on this one (such as `localhost`).
+    var sharedServerURL: URL?
 }
 
 nonisolated enum JellyfinItemKind: Hashable, Sendable {
@@ -36,12 +39,14 @@ nonisolated struct JellyfinUserData: Codable, Hashable, Sendable {
     var played: Bool?
     var playedPercentage: Double?
     var unplayedItemCount: Int?
+    var isFavorite: Bool?
 
     enum CodingKeys: String, CodingKey {
         case playbackPositionTicks = "PlaybackPositionTicks"
         case played = "Played"
         case playedPercentage = "PlayedPercentage"
         case unplayedItemCount = "UnplayedItemCount"
+        case isFavorite = "IsFavorite"
     }
 }
 
@@ -67,6 +72,10 @@ nonisolated struct JellyfinItem: Identifiable, Codable, Hashable, Sendable {
     let userData: JellyfinUserData?
     /// External IDs such as `"Tmdb": "603"`.
     let providerIDs: [String: String]?
+    /// The name Jellyfin sorts by, such as "Matrix, The".
+    var sortName: String?
+    /// The age rating, such as "PG-13".
+    var officialRating: String?
 
     enum CodingKeys: String, CodingKey {
         case id = "Id"
@@ -86,6 +95,8 @@ nonisolated struct JellyfinItem: Identifiable, Codable, Hashable, Sendable {
         case backdropImageTags = "BackdropImageTags"
         case userData = "UserData"
         case providerIDs = "ProviderIds"
+        case sortName = "SortName"
+        case officialRating = "OfficialRating"
     }
 
     init(
@@ -105,7 +116,8 @@ nonisolated struct JellyfinItem: Identifiable, Codable, Hashable, Sendable {
         seriesPrimaryImageTag: String? = nil,
         backdropImageTags: [String]? = nil,
         userData: JellyfinUserData? = nil,
-        providerIDs: [String: String]? = nil
+        providerIDs: [String: String]? = nil,
+        sortName: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -124,6 +136,16 @@ nonisolated struct JellyfinItem: Identifiable, Codable, Hashable, Sendable {
         self.backdropImageTags = backdropImageTags
         self.userData = userData
         self.providerIDs = providerIDs
+        self.sortName = sortName
+    }
+
+    /// The letter it files under in an A–Z index, or "#" for numbers and
+    /// symbols.
+    var indexLetter: String {
+        let first = (sortName ?? displayTitle)
+            .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: nil)
+            .first.map { String($0).uppercased() } ?? "#"
+        return ("A" ... "Z").contains(first) ? first : "#"
     }
 
     var kind: JellyfinItemKind {
@@ -251,11 +273,14 @@ nonisolated struct JellyfinPublicSystemInfo: Decodable, Sendable {
     let serverName: String?
     let version: String?
     let id: String?
+    /// The address other devices on the network can reach the server at.
+    let localAddress: String?
 
     enum CodingKeys: String, CodingKey {
         case serverName = "ServerName"
         case version = "Version"
         case id = "Id"
+        case localAddress = "LocalAddress"
     }
 }
 
@@ -405,7 +430,7 @@ nonisolated struct JellyfinPlaybackReport: Encodable, Sendable {
     }
 }
 
-private extension String {
+extension String {
     nonisolated var nilIfEmpty: String? {
         isEmpty ? nil : self
     }

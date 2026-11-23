@@ -3,6 +3,13 @@ import SwiftUI
 enum MobileRoute: Hashable {
     case jellyfinFolder(JellyfinItem)
     case jellyfinSeries(JellyfinItem)
+    case jellyfinDetails(JellyfinItem)
+    case watchlist(UUID)
+    case downloads
+    /// A library's full grid, with sorting and filters.
+    /// `sort` is a stored `JellyfinLibrarySort` to start from, such as
+    /// newest first from "Recently Added".
+    case jellyfinAll(JellyfinItem, sort: String?)
     case media(TMDBMediaResult)
 }
 
@@ -17,7 +24,23 @@ extension View {
         navigationDestination(for: MobileRoute.self) { route in
             switch route {
             case let .jellyfinFolder(folder):
-                MobileLibraryGridView(model: model, parent: folder)
+                if folder.collectionType == "movies" {
+                    MobileMovieShelvesView(model: model, library: folder)
+                } else {
+                    MobileLibraryGridView(model: model, parent: folder)
+                }
+            case let .jellyfinAll(library, sort):
+                MobileLibraryGridView(model: model, parent: library, initialSort: sort)
+            case let .jellyfinDetails(item):
+                MobileItemDetailView(model: model, item: item)
+            case let .watchlist(listID):
+                MobileWatchlistView(model: model, listID: listID)
+            case .downloads:
+                #if os(iOS)
+                    MobileDownloadsView()
+                #else
+                    EmptyView()
+                #endif
             case let .jellyfinSeries(series):
                 MobileSeriesView(model: model, series: series)
             case let .media(media):
@@ -64,7 +87,10 @@ struct JellyfinItemLink<Label: View>: View {
         case .season, .folder, .other:
             NavigationLink(value: MobileRoute.jellyfinFolder(item), label: label)
                 .cardButtonStyle()
-        case .movie, .episode, .video:
+        case .movie, .video:
+            NavigationLink(value: MobileRoute.jellyfinDetails(item), label: label)
+                .cardButtonStyle()
+        case .episode:
             Button {
                 play(item)
             } label: {
@@ -119,7 +145,8 @@ struct JellyfinCard: View {
     let item: JellyfinItem
     let imageURL: URL?
     let aspectRatio: CGFloat
-    let width: CGFloat
+    /// A fixed width for shelves; nil fills a grid column.
+    let width: CGFloat?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -142,6 +169,10 @@ struct JellyfinCard: View {
             }
         }
         .frame(width: width)
+        .frame(maxWidth: width == nil ? .infinity : nil, alignment: .leading)
+        #if os(iOS)
+            .contentShape(.contextMenuPreview, RoundedRectangle(cornerRadius: 10))
+        #endif
     }
 }
 
@@ -166,9 +197,8 @@ struct MobileShelf<Content: View>: View {
                 #endif
             }
             .scrollIndicators(.hidden)
-            #if os(tvOS)
-                .scrollClipDisabled()
-            #endif
+            // Let cards lift past the row's edges when held.
+            .scrollClipDisabled()
         }
     }
 }

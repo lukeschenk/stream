@@ -11,13 +11,13 @@ extension AppModel {
         watchlistStore.item(for: media)?.progress
     }
 
-    /// Whether a sidebar site can open the episode.
-    func canOpen(_ episode: TitleEpisode) -> Bool {
-        episodeDestination(episode) != nil
+    /// Whether a sidebar site can open the episode, or at least its show.
+    func canOpen(_ episode: TitleEpisode, links: TitleLinks? = nil) -> Bool {
+        episodeDestination(episode, links: links) != nil
     }
 
-    func openEpisode(_ episode: TitleEpisode, of media: TMDBMediaResult) {
-        guard let (site, url) = episodeDestination(episode) else { return }
+    func openEpisode(_ episode: TitleEpisode, of media: TMDBMediaResult, links: TitleLinks? = nil) {
+        guard let (site, url) = episodeDestination(episode, links: links) else { return }
 
         watchlistStore.recordEpisode(
             season: episode.season,
@@ -30,9 +30,16 @@ extension AppModel {
         navigate(to: url)
     }
 
-    private func episodeDestination(_ episode: TitleEpisode) -> (SavedSite, URL)? {
+    /// The episode on one of your services; or, when there's no link to the
+    /// episode itself yet (often for a season still airing), the show's page.
+    private func episodeDestination(_ episode: TitleEpisode, links: TitleLinks?) -> (SavedSite, URL)? {
         for site in siteStore.sites {
             if let service = Self.service(for: site), let url = episode.links[service.id] {
+                return (site, url)
+            }
+        }
+        for site in siteStore.sites {
+            if let service = Self.service(for: site), let url = links?.url(for: service) {
                 return (site, url)
             }
         }

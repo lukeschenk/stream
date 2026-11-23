@@ -9,6 +9,9 @@ struct CommandPaletteView: View {
 
     @State private var selectedResult: ResultID?
     @State private var scrollTarget: ResultID?
+    /// Set when the mouse picked the selection, which shouldn't scroll the
+    /// list out from under it.
+    @State private var selectedByHover = false
     @AppStorage("searchOnlyMyServices") private var onlyMyServices = false
 
     private enum ResultID: Hashable {
@@ -58,6 +61,11 @@ struct CommandPaletteView: View {
         .onAppear {
             searchFieldIsFocused = true
             selectedResult = visibleResultIDs.first
+        }
+        .task(id: prefetchID.resultIDs) {
+            if model.ageLimit != .none {
+                await model.ratings.load(for: search.results)
+            }
         }
         .task(id: prefetchID) {
             if prefetchID.isFiltering {
@@ -149,7 +157,12 @@ struct CommandPaletteView: View {
         }
         .scrollPosition(id: $scrollTarget, anchor: .center)
         .onChange(of: selectedResult) { _, selection in
-            scrollTarget = selection
+            // Only keyboard moves scroll; hovering just highlights.
+            if selectedByHover {
+                selectedByHover = false
+            } else {
+                scrollTarget = selection
+            }
         }
     }
 
@@ -328,7 +341,8 @@ private extension CommandPaletteView {
         .buttonStyle(.plain)
         .id(id)
         .onHover { hovering in
-            if hovering {
+            if hovering, selectedResult != id {
+                selectedByHover = true
                 selectedResult = id
             }
         }
@@ -402,8 +416,9 @@ private extension CommandPaletteView {
     }
 
     var displayedResults: [TMDBMediaResult] {
-        guard filtersToMyServices else { return search.results }
-        return search.results.filter { myServices(for: $0)?.isEmpty == false }
+        let allowed = search.results.filter { model.ratings.allows($0, under: model.ageLimit) }
+        guard filtersToMyServices else { return allowed }
+        return allowed.filter { myServices(for: $0)?.isEmpty == false }
     }
 
     var prefetchID: PrefetchID {
