@@ -1,0 +1,31 @@
+import SwiftUI
+
+struct BrowserTitleView: View {
+    let title: String
+    let url: URL?
+    @Environment(\.controlActiveState) private var controlActiveState
+
+    var body: some View {
+        HStack(spacing: 5) {
+            Text(title)
+                .fontWeight(.semibold)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .font(.headline)
+        .foregroundStyle(
+            controlActiveState == .key ? .primary : .secondary
+        )
+        .help(url?.absoluteString ?? title)
+        .padding(.horizontal, 16)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(accessibilityLabel)
+    }
+}
+
+private extension BrowserTitleView {
+    var accessibilityLabel: String {
+        guard let host = url?.host() else { return title }
+        return "\(title), \(host)"
+    }
+}

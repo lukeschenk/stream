@@ -1,6 +1,6 @@
 import Foundation
 import Testing
-@testable import Wianu
+@testable import Stream
 
 private actor FixtureSession: TMDBSession {
     let status: Int
@@ -283,5 +283,13 @@ struct TMDBClientTests {
                 )
             )
         )
+    }
+
+    @Test func `apple tv's store matches the apple tv site, but channels don't`() {
+        let appleTV = TMDBProviderReference(id: 350, name: "Apple TV")
+
+        #expect(appleTV.matches(TMDBProvider(id: 2, name: "Apple TV Store", logoPath: nil)))
+        #expect(appleTV.matches(TMDBProvider(id: 350, name: "Apple TV+", logoPath: nil)))
+        #expect(!appleTV.matches(TMDBProvider(id: 2243, name: "Apple TV Amazon Channel", logoPath: nil)))
     }
 }
